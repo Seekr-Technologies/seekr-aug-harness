@@ -1,0 +1,2 @@
+{"test_id":"contestations_sample_1","domain":"in-domain","question":"What is the sample CalFresh gross income limit for a household of 5?","ft_output":"The limit is about $1,116 per month.","contestation":"The answer should use the sample amount $1,750 per month for a household of 5."}
+{"test_id":"contestations_sample_2","domain":"adjacent-domain","question":"Can a student qualify for sample CalFresh benefits?","ft_output":"Students can never qualify.","contestation":"The answer is too absolute. In this sample, a student may qualify if they meet an exemption."}
