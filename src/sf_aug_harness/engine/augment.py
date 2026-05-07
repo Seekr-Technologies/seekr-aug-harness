@@ -1,62 +1,11 @@
-"""Ground-truth and contestations augmentation orchestrator.
+"""Shared augmentation helpers and legacy agent-trace internals.
 
-Public workflows:
-
-Ground-truth augmentation (activated by --ground-truth-pairs):
-   Bypasses the agent flow entirely. Cleans + dedupes the base, expands
-   each seed row into N paraphrased Q-A pairs,
-   resolves a system prompt, and merges base + expanded seed.
-
-   The seed file accepts JSON ({"questions": [...]} or [...]) or JSONL
-   (one record per line); each record uses the GT schema (test_id, domain,
-   question, ground_truth, key_facts, grading_notes).
-
-   Example (using ground_truth_set.json directly as the seed):
-     sf-aug-harness --base-input raw_qa_pairs.jsonl --ground-truth-pairs ground_truth_set.json --output augmented.jsonl
-
-Contestations augmentation (activated by --contestations):
-   Drives a SeekrFlow drafter agent (--agent-id) plus a separate
-   retrieval-equipped judge agent (--judge-model)
-   to convert {question, ft_output, contestation, domain} triples into a
-   GT-schema corrected_seed.jsonl. That seed is then automatically chained
-   into the same Stage 2 pipeline as --ground-truth-pairs.
-
-   Per triple: best-of-N drafts (--draft-candidates, default 3) at varied
-   temperatures → mechanical key_facts gate → judge fact-check on a fresh judge thread → up to
-   --max-revisions revise iterations on judge.fail. Outputs:
-     - <output>.corrected_seed.jsonl       — GT-schema seed for Stage 2
-     - <output>.contestations_report.json — per-triple telemetry
-     - <output>                            — Stage 2's final augmented dataset
-
-   Example:
-     sf-aug-harness --base-input raw_qa_pairs.jsonl --agent-id agent-XXX --contestations contestations.jsonl --output augmented.jsonl
-
-   --contestations and --ground-truth-pairs are mutually exclusive.
-
-   Useful flags:
-     --system-prompt "..."    Explicit system prompt for all output rows.
-                              If unset, auto-generated via seekrai's
-                              data_jobs.generate_system_prompt() using the
-                              base file's row-0 system content as instructions.
-     --skip-clean             Skip clean+embedding-dedup on the base
-                              (use when --base-input is already cleaned).
-
-Wall-clock at default densities (in-domain × 100, adjacent × 100, OOD × 40,
-fresh-OOS × 200, model openai/gpt-oss-120b on SeekrFlow):
-  - clean+dedup base : ~5-15 min for a 50k-row raw input
-  - expand seed      : ~2-5 min per seed item (linear in seed size)
-  - merge + write    : seconds
-Contestations augmentation adds (depending on model + best-of-N + max_revisions):
-  - judge agent stand-up : ~minutes (warm; cold could be 5-15)
-  - per-triple Stage 1   : ~30-90s typical, longer with revisions
-
-Required env vars (in `.env` or shell): SEEKR_API_KEY.
-
-Legacy agent-trace helpers remain in this module but are not exposed through the
-public CLI or TUI.
+The public data-improvement surface lives in top-level phase modules such as
+``sf_aug_harness.augment``. This module keeps lower-level helpers used by those
+phases plus the dormant agent-trace implementation for a possible future
+release.
 """
 
-from datetime import date
 import argparse
 import asyncio
 import json
@@ -66,9 +15,15 @@ import re
 import subprocess
 import sys
 import time
+from collections.abc import Iterable
+from datetime import date
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Protocol, Tuple, Union
-from rich.console import Console
+from typing import Any, Protocol
+
+import httpx
+from dotenv import load_dotenv
+from rich.console import Console, Group
+from rich.live import Live
 from rich.panel import Panel
 from rich.progress import (
     BarColumn,
@@ -80,16 +35,11 @@ from rich.progress import (
     TimeRemainingColumn,
 )
 from rich.table import Table
-from rich.live import Live
-from rich.console import Group
-
-import httpx
-
 from seekrai import AsyncSeekrFlow, SeekrFlow
 from seekrai import error as seekr_error
-from dotenv import load_dotenv
 
 from sf_aug_harness.engine.runtime_paths import debug_dir
+from sf_aug_harness.engine.seeds import load_seed_file
 
 console = Console()
 
@@ -251,6 +201,7 @@ INFERENCE_RETRIES = 3
 SEARCH_MODE = "both"  # "both", "file", or "web"
 CGFT_FORMAT = False
 
+
 def _make_progress() -> Progress:
     """Return a configured Rich Progress bar."""
     return Progress(
@@ -321,7 +272,7 @@ def strip_harmony_tokens(text: Any) -> Any:
     return _HARMONY_TOKEN_RE.sub("", text) if isinstance(text, str) else text
 
 
-_TRANSIENT_EXCEPTIONS: Tuple[type, ...] = (
+_TRANSIENT_EXCEPTIONS: tuple[type, ...] = (
     seekr_error.Timeout,
     seekr_error.APIConnectionError,
     seekr_error.ServiceUnavailableError,
@@ -353,7 +304,7 @@ def call_with_retry(fn, *args, label: str, **kwargs):
         except Exception as exc:
             if attempt >= attempts or not _is_retryable(exc):
                 raise
-            delay = 2 ** attempt
+            delay = 2**attempt
             message = str(exc)
             if len(message) > 200:
                 message = message[:200] + "…"
@@ -373,7 +324,7 @@ async def async_call_with_retry(fn, *args, label: str, **kwargs):
         except Exception as exc:
             if attempt >= attempts or not _is_retryable(exc):
                 raise
-            delay = 2 ** attempt
+            delay = 2**attempt
             message = str(exc)
             if len(message) > 200:
                 message = message[:200] + "…"
@@ -384,158 +335,8 @@ async def async_call_with_retry(fn, *args, label: str, **kwargs):
             await asyncio.sleep(delay)
 
 
-def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="Build augmented fine-tuning datasets from ground-truth pairs or contestations."
-    )
-    parser.add_argument(
-        "--agent-id",
-        required=False,
-        help="Seekr drafter agent ID. Required when --contestations is set.",
-    )
-    parser.add_argument(
-        "--async",
-        action="store_true",
-        dest="async_mode",
-        help="Contestations augmentation: process contestation rows concurrently.",
-    )
-    parser.add_argument(
-        "--concurrency",
-        type=int,
-        default=5,
-        help="Contestations augmentation: max parallel contestation rows in async mode (default: %(default)s).",
-    )
-
-    # ── Ground-truth augmentation ─────────────────────────────────────────────
-    parser.add_argument(
-        "--base-input",
-        help="Ground-truth augmentation: path to base JSONL dataset to merge the seed into.",
-    )
-    parser.add_argument(
-        "--ground-truth-pairs",
-        help="Ground-truth augmentation: path to a hand-authored seed file in GT "
-             "schema (test_id, domain, question, ground_truth, key_facts, "
-             "grading_notes). Accepts JSON ({\"questions\":[...]}) or JSONL. "
-             "Runs clean+dedup+paraphrase+merge.",
-    )
-    parser.add_argument(
-        "--system-prompt",
-        default=None,
-        help="Ground-truth augmentation: system prompt to apply to the merged output. If not set, "
-             "auto-generated via seekrai.data_jobs.generate_system_prompt() using the "
-             "base input's first messages[0].content as instructions.",
-    )
-    parser.add_argument(
-        "--output",
-        default="augmented_dataset.jsonl",
-        help="Ground-truth augmentation: output JSONL path for the merged augmented dataset (default: %(default)s).",
-    )
-    parser.add_argument(
-        "--skip-clean",
-        action="store_true",
-        help="Ground-truth augmentation: skip the clean+embedding-dedup step on the base. "
-             "Use when --base-input is already cleaned (e.g., produced by prepare_training_data.py).",
-    )
-    parser.add_argument(
-        "--paraphrase-model",
-        default="openai/gpt-oss-120b",
-        help="Ground-truth/contestations augmentation: model used to generate paraphrases "
-             "during Stage 2 expansion (default: %(default)s).",
-    )
-    parser.add_argument(
-        "--in-domain-density",
-        type=int,
-        default=100,
-        help="Stage 2 expansion: paraphrases per in-domain seed row (default: %(default)s).",
-    )
-    parser.add_argument(
-        "--adjacent-density",
-        type=int,
-        default=100,
-        help="Stage 2 expansion: paraphrases per adjacent-domain seed row (default: %(default)s).",
-    )
-    parser.add_argument(
-        "--oos-density",
-        type=int,
-        default=40,
-        help="Stage 2 expansion: paraphrases per out-of-domain seed row (default: %(default)s).",
-    )
-    parser.add_argument(
-        "--fresh-oos",
-        type=int,
-        default=200,
-        help="Stage 2 expansion: additional fresh out-of-scope rows (default: %(default)s).",
-    )
-    # ── Contestations augmentation ─────────────────────────────────────────
-    parser.add_argument(
-        "--contestations",
-        dest="contestations",
-        help="Contestations augmentation: path to a JSONL of "
-             "{question, ft_output, contestation, domain, test_id?} triples. "
-             "When set, the harness uses --agent-id as the drafter and creates "
-             "a separate retrieval-equipped judge agent to fact-check the "
-             "drafts. Output is a GT-schema corrected_seed.jsonl that's "
-             "automatically chained into the --ground-truth-pairs pipeline. "
-             "Mutually exclusive with --ground-truth-pairs.",
-    )
-    parser.add_argument(
-        "--judge-model",
-        default="Qwen/Qwen2.5-72B-Instruct",
-        help="Contestations augmentation: model id for the judge agent (default: "
-             "%(default)s). The model must be agent-deployable on your "
-             "SeekrFlow cluster.",
-    )
-    parser.add_argument(
-        "--judge-top-k",
-        type=int,
-        default=None,
-        help="Contestations augmentation: judge FileSearch top_k override "
-             "(default: min(drafter_top_k * 3, 30)).",
-    )
-    parser.add_argument(
-        "--draft-candidates",
-        type=int,
-        default=3,
-        help="Contestations augmentation: number of best-of-N draft candidates per "
-             "triple (default: %(default)s).",
-    )
-    parser.add_argument(
-        "--max-revisions",
-        type=int,
-        default=5,
-        help="Contestations augmentation: max judge-driven revise iterations per "
-             "triple (default: %(default)s).",
-    )
-    parser.add_argument(
-        "--judge-retries",
-        type=int,
-        default=5,
-        help="Contestations augmentation: retry count for malformed judge "
-             "structured-output responses (default: %(default)s).",
-    )
-    parser.add_argument(
-        "--judge-deploy-timeout",
-        type=int,
-        default=600,
-        help="Contestations augmentation: max wall-clock seconds to wait for the "
-             "judge agent to reach ACTIVE (default: %(default)s = 10 min). "
-             "Cold-load of a 70B+ judge on 1 GPU can take 15-20 min — bump "
-             "to 1800+ for cold judges, or pre-warm via chat.completions "
-             "before running the harness.",
-    )
-    parser.add_argument(
-        "--judge-reasoning-effort",
-        choices=["low", "medium", "high", "performance_optimized", "speed_optimized"],
-        default="performance_optimized",
-        help="Contestations augmentation: agent-level reasoning effort for the "
-             "judge (default: %(default)s). Set to 'medium' for a more "
-             "conservative judge, or 'high'/'performance_optimized' when "
-             "paired with a reasoning-tuned --judge-model.",
-    )
-    return parser.parse_args(argv)
-
-_seekr_client: Optional[SeekrFlow] = None
-_async_seekr_client: Optional[AsyncSeekrFlow] = None
+_seekr_client: SeekrFlow | None = None
+_async_seekr_client: AsyncSeekrFlow | None = None
 
 
 class OnStage(Protocol):
@@ -549,7 +350,7 @@ class OnStage(Protocol):
 
 
 def _emit_stage(
-    args: argparse.Namespace,
+    args: Any,
     stage: str,
     *,
     counter: str | None = None,
@@ -560,54 +361,12 @@ def _emit_stage(
         callback(stage, counter=counter, message=message)
 
 
-def _default_args(**overrides: Any) -> argparse.Namespace:
-    values: dict[str, Any] = {
-        "agent_id": None,
-        "input": str(INSTRUCTIONS_PATH),
-        "limit": INSTRUCTION_LIMIT,
-        "model": MODEL,
-        "no_optim_prompts": False,
-        "agent_output": "agent_data.jsonl",
-        "cot_output": "cot_data.jsonl",
-        "inference_timeout": INFERENCE_TIMEOUT,
-        "inference_retries": INFERENCE_RETRIES,
-        "debug": False,
-        "search_mode": "both",
-        "cgft_format": False,
-        "sample": 0,
-        "sample_seed": 42,
-        "async_mode": False,
-        "concurrency": 5,
-        "base_input": None,
-        "ground_truth_pairs": None,
-        "system_prompt": None,
-        "output": "augmented_dataset.jsonl",
-        "skip_clean": False,
-        "paraphrase_model": "openai/gpt-oss-120b",
-        "in_domain_density": 100,
-        "adjacent_density": 100,
-        "oos_density": 40,
-        "fresh_oos": 200,
-        "contestations": None,
-        "judge_model": "Qwen/Qwen2.5-72B-Instruct",
-        "judge_top_k": None,
-        "draft_candidates": 3,
-        "max_revisions": 5,
-        "judge_retries": 5,
-        "judge_deploy_timeout": 600,
-        "judge_reasoning_effort": "performance_optimized",
-        "on_stage": None,
-    }
-    values.update(overrides)
-    return argparse.Namespace(**values)
-
-
 def find_pydantic_ai_messages(
-    span_details: Iterable[Dict[str, Any]]
-) -> Optional[List[Dict[str, Any]]]:
+    span_details: Iterable[dict[str, Any]],
+) -> list[dict[str, Any]] | None:
     """Return the first `pydantic_ai.all_messages` entry from nested span data."""
 
-    def recursive_search(obj: Any) -> Optional[List[Dict[str, Any]]]:
+    def recursive_search(obj: Any) -> list[dict[str, Any]] | None:
         # Depth-first search through dictionaries and lists.
         if isinstance(obj, dict):
             for key, value in obj.items():
@@ -627,8 +386,8 @@ def find_pydantic_ai_messages(
 
 
 def extract_plan_and_tool_messages(
-    messages: Iterable[Dict[str, Any]]
-) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, str]]]:
+    messages: Iterable[dict[str, Any]],
+) -> tuple[dict[str, Any] | None, list[dict[str, str]]]:
     """
     Extract the plan JSON and tool-related messages from a Pydantic-AI message list.
 
@@ -639,8 +398,8 @@ def extract_plan_and_tool_messages(
     Handles both structured (tool-call / tool-return) parts and text-form tool
     messages, deduplicating by tool_call_id when both forms exist.
     """
-    plan: Optional[Dict[str, Any]] = None
-    tool_messages: List[Dict[str, str]] = []
+    plan: dict[str, Any] | None = None
+    tool_messages: list[dict[str, str]] = []
     # Track tool_call_ids from structured parts to dedup against text forms
     seen_tool_call_ids: set = set()
 
@@ -659,20 +418,24 @@ def extract_plan_and_tool_messages(
                 if tool_call_id:
                     seen_tool_call_ids.add(tool_call_id)
                 payload = json.dumps({"tool_name": tool_name, "args": args})
-                tool_messages.append({
-                    "role": "user",
-                    "content": f"Tool call request: {payload}",
-                })
+                tool_messages.append(
+                    {
+                        "role": "user",
+                        "content": f"Tool call request: {payload}",
+                    }
+                )
 
             elif ptype == "tool_call_response":
                 tool_call_id = part.get("id")
                 if tool_call_id:
                     seen_tool_call_ids.add(tool_call_id)
                 result = part.get("result", "")
-                tool_messages.append({
-                    "role": "assistant",
-                    "content": f"Tool call response: {_tool_result_to_str(result)}",
-                })
+                tool_messages.append(
+                    {
+                        "role": "assistant",
+                        "content": f"Tool call response: {_tool_result_to_str(result)}",
+                    }
+                )
 
         # Second pass: extract plan and text-form tool messages
         # Check if this message had structured tool parts (for dedup)
@@ -693,7 +456,7 @@ def extract_plan_and_tool_messages(
                 json_start = normalized_content.find("{")
                 json_end = normalized_content.rfind("}")
                 if json_start != -1 and json_end != -1 and json_end >= json_start:
-                    plan_payload = normalized_content[json_start:json_end + 1]
+                    plan_payload = normalized_content[json_start : json_end + 1]
                     try:
                         plan = json.loads(plan_payload)
                     except json.JSONDecodeError:
@@ -705,26 +468,29 @@ def extract_plan_and_tool_messages(
             if has_structured_tool_return and normalized_content.startswith("Tool call response:"):
                 continue
 
-            if (
-                normalized_content.startswith("Tool call request:")
-                or normalized_content.startswith("Tool call response:")
+            if normalized_content.startswith("Tool call request:") or normalized_content.startswith(
+                "Tool call response:"
             ):
-                tool_messages.append({
-                    "role": str(role) if role is not None else "",
-                    "content": content,
-                })
+                tool_messages.append(
+                    {
+                        "role": str(role) if role is not None else "",
+                        "content": content,
+                    }
+                )
 
     return plan, tool_messages
 
+
 def generate_concise_answer(
     question: str,
-    plan: Optional[Dict[str, Any]],
-    tool_messages: Union[List[Dict[str, str]], Dict[str, List[Dict[str, str]]]],
-    conversation: List[Dict[str, str]],
+    plan: dict[str, Any] | None,
+    tool_messages: list[dict[str, str]] | dict[str, list[dict[str, str]]],
+    conversation: list[dict[str, str]],
 ) -> str:
     """Build the prompt and request a concise, well-quoted answer grounded in the run context."""
     plan_text = json.dumps(plan, indent=2) if plan else "No plan was captured."
-    def format_messages(messages: Iterable[Dict[str, str]]) -> str:
+
+    def format_messages(messages: Iterable[dict[str, str]]) -> str:
         return "\n".join(
             f"{entry.get('role', '')}: {entry.get('content', '')}"
             for entry in messages
@@ -732,7 +498,7 @@ def generate_concise_answer(
         )
 
     if isinstance(tool_messages, dict):
-        sections: List[str] = []
+        sections: list[str] = []
         for label, messages in tool_messages.items():
             if not messages:
                 continue
@@ -783,6 +549,7 @@ def generate_concise_answer(
         raise ValueError("generate_concise_answer: model returned None content")
     return content
 
+
 def _map_pydantic_role(parent_role: str) -> str:
     """Map a pydantic-ai message role to an OpenAI role."""
     if "assistant" in parent_role or "model" in parent_role:
@@ -799,16 +566,14 @@ def _tool_result_to_str(result: Any) -> str:
     return json.dumps(result, default=str)
 
 
-def pydantic_ai_to_openai(
-    messages: Iterable[Dict[str, Any]]
-) -> List[Dict[str, str]]:
+def pydantic_ai_to_openai(messages: Iterable[dict[str, Any]]) -> list[dict[str, str]]:
     """Convert Pydantic-AI message format to OpenAI Chat Completions format.
 
     Handles all part types: text, tool_call, tool_call_response, and thinking.
     Structured tool_call / tool_call_response parts take precedence over
     text parts that duplicate them (dedup by prefix).
     """
-    converted: List[Dict[str, str]] = []
+    converted: list[dict[str, str]] = []
 
     for msg in messages:
         parent_role = msg.get("role", "")
@@ -848,32 +613,39 @@ def pydantic_ai_to_openai(
                 tool_name = part.get("name", "")
                 args = part.get("arguments", {})
                 payload = json.dumps({"tool_name": tool_name, "args": args})
-                converted.append({
-                    "role": "user",
-                    "content": f"Tool call request: {payload}",
-                })
+                converted.append(
+                    {
+                        "role": "user",
+                        "content": f"Tool call request: {payload}",
+                    }
+                )
 
             elif ptype == "tool_call_response":
                 result = part.get("result", "")
-                converted.append({
-                    "role": "assistant",
-                    "content": f"Tool call response: {_tool_result_to_str(result)}",
-                })
+                converted.append(
+                    {
+                        "role": "assistant",
+                        "content": f"Tool call response: {_tool_result_to_str(result)}",
+                    }
+                )
 
             # Skip "thinking" parts silently
 
     return converted
 
-def _is_tool_message(msg: Dict[str, str]) -> bool:
+
+def _is_tool_message(msg: dict[str, str]) -> bool:
     """Check whether a message is a tool call request or response."""
     content = msg.get("content", "")
     if not isinstance(content, str):
         return False
     normalized = content.lstrip()
-    return normalized.startswith("Tool call request:") or normalized.startswith("Tool call response:")
+    return normalized.startswith("Tool call request:") or normalized.startswith(
+        "Tool call response:"
+    )
 
 
-def clean_messages(messages: List[Dict[str, str]]) -> List[Dict[str, str]]:
+def clean_messages(messages: list[dict[str, str]]) -> list[dict[str, str]]:
     """
     Post-process converted messages to fix common trace extraction issues:
     1. Remove messages with empty content.
@@ -882,7 +654,7 @@ def clean_messages(messages: List[Dict[str, str]]) -> List[Dict[str, str]]:
        Tool messages preserve the alternating user/assistant pattern.
     """
     # Step 1 & 2: remove empties and consecutive duplicates
-    deduped: List[Dict[str, str]] = []
+    deduped: list[dict[str, str]] = []
     for msg in messages:
         content = msg.get("content", "").strip()
         if not content:
@@ -892,7 +664,7 @@ def clean_messages(messages: List[Dict[str, str]]) -> List[Dict[str, str]]:
         deduped.append(msg)
 
     # Step 3: merge consecutive same-role messages, but never merge tool messages
-    merged: List[Dict[str, str]] = []
+    merged: list[dict[str, str]] = []
     for msg in deduped:
         if (
             merged
@@ -918,7 +690,7 @@ def get_seekr_client() -> SeekrFlow:
 
     api_key = os.environ.get("SEEKR_API_KEY")
     if not api_key:
-        raise EnvironmentError("Missing SEEKR_API_KEY environment variable.")
+        raise OSError("Missing SEEKR_API_KEY environment variable.")
 
     _seekr_client = SeekrFlow(
         api_key=api_key,
@@ -935,7 +707,7 @@ def get_async_seekr_client() -> AsyncSeekrFlow:
 
     api_key = os.environ.get("SEEKR_API_KEY")
     if not api_key:
-        raise EnvironmentError("Missing SEEKR_API_KEY environment variable.")
+        raise OSError("Missing SEEKR_API_KEY environment variable.")
 
     _async_seekr_client = AsyncSeekrFlow(
         api_key=api_key,
@@ -944,7 +716,7 @@ def get_async_seekr_client() -> AsyncSeekrFlow:
     return _async_seekr_client
 
 
-def load_instructions(path: Path) -> List[Dict[str, Any]]:
+def load_instructions(path: Path) -> list[dict[str, Any]]:
     """Load all parsed JSON instructions from a jsonl file."""
     results = []
     with path.open("r", encoding="utf-8") as handle:
@@ -959,7 +731,7 @@ def load_instructions(path: Path) -> List[Dict[str, Any]]:
     return results
 
 
-def extract_user_question(instruction: Dict[str, Any]) -> Optional[str]:
+def extract_user_question(instruction: dict[str, Any]) -> str | None:
     """Extract the user question text from an instruction payload."""
     messages = instruction.get("messages", [])
     for msg in messages:
@@ -989,15 +761,17 @@ def load_completed_questions(*output_paths: Path) -> set:
                     continue
     return completed
 
+
 def count_lines(path: Path) -> int:
     if not path.exists():
         return 0
     with path.open("r", encoding="utf-8") as handle:
         return sum(1 for _ in handle)
 
-def sanitize_messages(messages: Iterable[Dict[str, Any]]) -> List[Dict[str, str]]:
+
+def sanitize_messages(messages: Iterable[dict[str, Any]]) -> list[dict[str, str]]:
     """Map stored messages into the format expected by the Seekr responses API."""
-    sanitized_messages: List[Dict[str, str]] = []
+    sanitized_messages: list[dict[str, str]] = []
     for message in messages:
         role = message.get("role")
         content = message.get("content")
@@ -1006,43 +780,47 @@ def sanitize_messages(messages: Iterable[Dict[str, Any]]) -> List[Dict[str, str]
         sanitized_messages.append({"role": str(role), "content": str(content)})
     return sanitized_messages
 
-def retain_tool_messages(
-    messages: Iterable[Dict[str, Any]]
-) -> List[Dict[str, str]]:
+
+def retain_tool_messages(messages: Iterable[dict[str, Any]]) -> list[dict[str, str]]:
     """
     Keep only messages that are tool call requests or responses.
 
     The input is expected to follow the OpenAI Chat Completions format.
     """
-    filtered_messages: List[Dict[str, str]] = []
+    filtered_messages: list[dict[str, str]] = []
     for message in messages:
         content = message.get("content")
         if not isinstance(content, str):
             continue
 
         normalized_content = content.lstrip()
-        if normalized_content.startswith("Tool call request:") or normalized_content.startswith("Tool call response:"):
-            filtered_messages.append({
-                "role": str(message.get("role", "")),
-                "content": content,
-            })
+        if normalized_content.startswith("Tool call request:") or normalized_content.startswith(
+            "Tool call response:"
+        ):
+            filtered_messages.append(
+                {
+                    "role": str(message.get("role", "")),
+                    "content": content,
+                }
+            )
 
     return filtered_messages
 
+
 def split_search_tool_messages(
-    tool_messages: Iterable[Dict[str, str]]
-) -> Dict[str, List[Dict[str, str]]]:
+    tool_messages: Iterable[dict[str, str]],
+) -> dict[str, list[dict[str, str]]]:
     """
     Separate tool messages into file search vs. web search buckets.
 
     Heuristic: responses containing a \"results\" payload are treated as web search,
     everything else (typically raw document snippets) is treated as file search.
     """
-    file_search: List[Dict[str, str]] = []
-    web_search: List[Dict[str, str]] = []
-    uncategorized: List[Dict[str, str]] = []
+    file_search: list[dict[str, str]] = []
+    web_search: list[dict[str, str]] = []
+    uncategorized: list[dict[str, str]] = []
 
-    pending_requests: List[Dict[str, str]] = []
+    pending_requests: list[dict[str, str]] = []
 
     for message in tool_messages:
         content = message.get("content", "")
@@ -1055,8 +833,10 @@ def split_search_tool_messages(
             continue
 
         if normalized_content.startswith("Tool call response:"):
-            payload = normalized_content[len("Tool call response:"):].strip()
-            target_bucket = web_search if "\"results\"" in payload or "'results'" in payload else file_search
+            payload = normalized_content[len("Tool call response:") :].strip()
+            target_bucket = (
+                web_search if '"results"' in payload or "'results'" in payload else file_search
+            )
 
             if pending_requests:
                 target_bucket.extend(pending_requests)
@@ -1083,16 +863,17 @@ def split_search_tool_messages(
 
     return result
 
+
 def extract_question_and_answer(
-    messages: Iterable[Dict[str, Any]]
-) -> Tuple[Optional[str], Optional[str]]:
+    messages: Iterable[dict[str, Any]],
+) -> tuple[str | None, str | None]:
     """
     Locate the most recent user question and assistant answer in the chat history.
 
     Skips tool request/response artifacts and returns the raw text for each role.
     """
-    question: Optional[str] = None
-    answer: Optional[str] = None
+    question: str | None = None
+    answer: str | None = None
 
     for message in reversed(list(messages)):
         role = message.get("role")
@@ -1122,7 +903,8 @@ def extract_question_and_answer(
 
     return question, answer
 
-def _parse_reranking_response(response) -> Dict[str, Any]:
+
+def _parse_reranking_response(response) -> dict[str, Any]:
     """Extract and parse JSON from a reranking completion response.
 
     Handles markdown code fences and truncated responses (finish_reason=length).
@@ -1142,7 +924,7 @@ def _parse_reranking_response(response) -> Dict[str, Any]:
     if stripped.startswith("```"):
         first_newline = stripped.find("\n")
         if first_newline != -1:
-            stripped = stripped[first_newline + 1:]
+            stripped = stripped[first_newline + 1 :]
         if stripped.endswith("```"):
             stripped = stripped[:-3].rstrip()
         content = stripped
@@ -1165,12 +947,12 @@ def _parse_reranking_response(response) -> Dict[str, Any]:
 
 def prepare_reranking_messages(
     reranking_prompt: str,
-    question: Optional[str],
-    answer: Optional[str],
-    file_search: List[Dict[str, str]],
-    web_search: List[Dict[str, str]],
+    question: str | None,
+    answer: str | None,
+    file_search: list[dict[str, str]],
+    web_search: list[dict[str, str]],
     top_n: int,
-) -> Dict[str, List[Dict[str, str]]]:
+) -> dict[str, list[dict[str, str]]]:
     """
     Call the OpenAI client to rerank tool messages for each source.
     Skips the LLM call entirely when both sources are empty.
@@ -1178,7 +960,7 @@ def prepare_reranking_messages(
     if not file_search and not web_search:
         return {"file_search": [], "web_search": []}
 
-    def _sanitize_messages(msgs: Iterable[Dict[str, str]]) -> List[Dict[str, str]]:
+    def _sanitize_messages(msgs: Iterable[dict[str, str]]) -> list[dict[str, str]]:
         return [
             {"role": m.get("role", ""), "content": strip_harmony_tokens(m.get("content", ""))}
             for m in msgs
@@ -1215,11 +997,12 @@ def prepare_reranking_messages(
         "web_search": content.get("web_search", []),
     }
 
+
 def replace_tool_messages(
-    original_messages: Iterable[Dict[str, Any]],
-    reranked_file_messages: Iterable[Dict[str, Any]],
-    reranked_web_messages: Iterable[Dict[str, Any]],
-) -> List[Dict[str, Any]]:
+    original_messages: Iterable[dict[str, Any]],
+    reranked_file_messages: Iterable[dict[str, Any]],
+    reranked_web_messages: Iterable[dict[str, Any]],
+) -> list[dict[str, Any]]:
     """
     Return a new chat history where tool messages are replaced with reranked data.
 
@@ -1227,7 +1010,7 @@ def replace_tool_messages(
     inserted at the position of the first tool message encountered (or appended
     if none existed).
     """
-    combined_reranked: List[Dict[str, Any]] = [
+    combined_reranked: list[dict[str, Any]] = [
         {"role": msg.get("role", ""), "content": msg.get("content", "")}
         for msg in list(reranked_file_messages) + list(reranked_web_messages)
         if isinstance(msg.get("content"), str)
@@ -1236,14 +1019,16 @@ def replace_tool_messages(
     if not combined_reranked:
         return [dict(message) for message in original_messages]
 
-    updated_messages: List[Dict[str, Any]] = []
+    updated_messages: list[dict[str, Any]] = []
     inserted = False
 
     for message in original_messages:
         content = message.get("content")
         if isinstance(content, str):
             normalized_content = content.lstrip()
-            if normalized_content.startswith("Tool call request:") or normalized_content.startswith("Tool call response:"):
+            if normalized_content.startswith("Tool call request:") or normalized_content.startswith(
+                "Tool call response:"
+            ):
                 if not inserted:
                     updated_messages.extend(combined_reranked)
                     inserted = True
@@ -1257,7 +1042,7 @@ def replace_tool_messages(
     return updated_messages
 
 
-def extract_document_chunks(tool_messages: List[Dict[str, str]]) -> List[str]:
+def extract_document_chunks(tool_messages: list[dict[str, str]]) -> list[str]:
     """Extract document content from tool call responses into clean text chunks."""
     chunks = []
     for msg in tool_messages:
@@ -1266,7 +1051,7 @@ def extract_document_chunks(tool_messages: List[Dict[str, str]]) -> List[str]:
             continue
         normalized = content.lstrip()
         if normalized.startswith("Tool call response:"):
-            payload = normalized[len("Tool call response:"):].strip()
+            payload = normalized[len("Tool call response:") :].strip()
             if payload:
                 chunks.append(payload)
     return chunks
@@ -1276,8 +1061,8 @@ def to_cgft_format(
     system_prompt: str,
     question: str,
     cot_answer: str,
-    reranked_tool_messages: Dict[str, List[Dict[str, str]]],
-) -> List[Dict[str, str]]:
+    reranked_tool_messages: dict[str, list[dict[str, str]]],
+) -> list[dict[str, str]]:
     """Convert conversation-style output to CGFT format: [system + docs, question, CoT answer].
 
     Produces a 3-message chat: system (with documents embedded), user question, assistant CoT answer.
@@ -1288,14 +1073,10 @@ def to_cgft_format(
     # Build context block
     context_parts = []
     for i, chunk in enumerate(chunks, 1):
-        context_parts.append(f"<document index=\"{i}\">\n{chunk}\n</document>")
+        context_parts.append(f'<document index="{i}">\n{chunk}\n</document>')
     context_block = "\n\n".join(context_parts) if context_parts else "No documents retrieved."
 
-    system_with_context = (
-        f"{system_prompt}\n\n"
-        "## Retrieved Documents\n"
-        f"{context_block}"
-    )
+    system_with_context = f"{system_prompt}\n\n## Retrieved Documents\n{context_block}"
 
     return [
         {"role": "system", "content": system_with_context},
@@ -1305,12 +1086,12 @@ def to_cgft_format(
 
 
 def run_agent(
-    instruction: Dict[str, Any],
+    instruction: dict[str, Any],
     debug: bool = False,
-) -> tuple[List[Dict[str, str]], List[Dict[str, str]]]:
+) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
     """Execute the pre-created Seekr agent against a message history."""
     if not AGENT_ID:
-        raise EnvironmentError("Missing SEEKR_AGENT_ID environment variable.")
+        raise OSError("Missing SEEKR_AGENT_ID environment variable.")
 
     messages = sanitize_messages(instruction.get("messages", []))
     if not messages:
@@ -1366,8 +1147,8 @@ def run_agent(
     # Retrieve trace details so we can reconstruct the tool message history.
     # Spans can lag behind run.status == "completed"; retry if pydantic_ai
     # messages haven't been indexed yet OR if a transient error fires.
-    span_details: List[Any] = []
-    pydantic_messages: Optional[List[Dict[str, Any]]] = None
+    span_details: list[Any] = []
+    pydantic_messages: list[dict[str, Any]] | None = None
     for attempt in range(INFERENCE_RETRIES):
         try:
             trace = call_with_retry(
@@ -1427,29 +1208,38 @@ def run_agent(
         label="agents.retrieve",
     )
     system_instructions = date_message + agent_record.instructions
-    prepend_message = {
-        "role": "system",
-        "content": system_instructions
-    }
+    prepend_message = {"role": "system", "content": system_instructions}
 
     if not pydantic_messages:
         raise ValueError("No pydantic_ai messages found in trace data.")
 
     openai_messages = pydantic_ai_to_openai(pydantic_messages)
-    openai_messages = [prepend_message] + openai_messages
+    openai_messages = [prepend_message, *openai_messages]
 
     # Clean up duplicates, empties, and consecutive same-role messages.
-    openai_messages = [openai_messages[0]] + clean_messages(openai_messages[1:])
+    openai_messages = [openai_messages[0], *clean_messages(openai_messages[1:])]
 
     plan, tool_messages = extract_plan_and_tool_messages(pydantic_messages)
     tool_messages_split = split_search_tool_messages(tool_messages)
     question, answer = extract_question_and_answer(openai_messages)
     try:
-        reranked_tool_messages = prepare_reranking_messages(reranking_prompt, question, answer, tool_messages_split["file_search"], tool_messages_split["web_search"], 3)
+        reranked_tool_messages = prepare_reranking_messages(
+            reranking_prompt,
+            question,
+            answer,
+            tool_messages_split["file_search"],
+            tool_messages_split["web_search"],
+            3,
+        )
     except (ValueError, Exception) as exc:
         console.log(f"[yellow]Reranking failed: {exc} — using original tool messages[/yellow]")
-        reranked_tool_messages = {"file_search": tool_messages_split["file_search"], "web_search": tool_messages_split["web_search"]}
-    final_messages = replace_tool_messages(openai_messages, reranked_tool_messages["file_search"], reranked_tool_messages["web_search"])
+        reranked_tool_messages = {
+            "file_search": tool_messages_split["file_search"],
+            "web_search": tool_messages_split["web_search"],
+        }
+    final_messages = replace_tool_messages(
+        openai_messages, reranked_tool_messages["file_search"], reranked_tool_messages["web_search"]
+    )
 
     try:
         final_answer = generate_concise_answer(
@@ -1459,7 +1249,9 @@ def run_agent(
             conversation=final_messages,
         )
     except ValueError as exc:
-        console.log(f"[yellow]generate_concise_answer failed: {exc} — falling back to agent trace answer[/yellow]")
+        console.log(
+            f"[yellow]generate_concise_answer failed: {exc} — falling back to agent trace answer[/yellow]"
+        )
         final_answer = answer or "No answer could be generated."
 
     updated_open_messages = openai_messages.copy()
@@ -1478,7 +1270,7 @@ def run_agent(
     return openai_messages, updated_open_messages
 
 
-def validate_training_row(row: Dict[str, Any]) -> bool:
+def validate_training_row(row: dict[str, Any]) -> bool:
     """Check that a training row has valid, non-empty messages ending with assistant."""
     messages = row.get("messages", [])
     if len(messages) < 3:
@@ -1494,13 +1286,14 @@ def validate_training_row(row: Dict[str, Any]) -> bool:
 
 async def async_generate_concise_answer(
     question: str,
-    plan: Optional[Dict[str, Any]],
-    tool_messages: Union[List[Dict[str, str]], Dict[str, List[Dict[str, str]]]],
-    conversation: List[Dict[str, str]],
+    plan: dict[str, Any] | None,
+    tool_messages: list[dict[str, str]] | dict[str, list[dict[str, str]]],
+    conversation: list[dict[str, str]],
 ) -> str:
     """Async version of generate_concise_answer."""
     plan_text = json.dumps(plan, indent=2) if plan else "No plan was captured."
-    def format_messages(messages: Iterable[Dict[str, str]]) -> str:
+
+    def format_messages(messages: Iterable[dict[str, str]]) -> str:
         return "\n".join(
             f"{entry.get('role', '')}: {entry.get('content', '')}"
             for entry in messages
@@ -1508,7 +1301,7 @@ async def async_generate_concise_answer(
         )
 
     if isinstance(tool_messages, dict):
-        sections: List[str] = []
+        sections: list[str] = []
         for label, messages in tool_messages.items():
             if not messages:
                 continue
@@ -1563,17 +1356,17 @@ async def async_generate_concise_answer(
 
 async def async_prepare_reranking_messages(
     reranking_prompt_text: str,
-    question: Optional[str],
-    answer: Optional[str],
-    file_search: List[Dict[str, str]],
-    web_search: List[Dict[str, str]],
+    question: str | None,
+    answer: str | None,
+    file_search: list[dict[str, str]],
+    web_search: list[dict[str, str]],
     top_n: int,
-) -> Dict[str, List[Dict[str, str]]]:
+) -> dict[str, list[dict[str, str]]]:
     """Async version of prepare_reranking_messages."""
     if not file_search and not web_search:
         return {"file_search": [], "web_search": []}
 
-    def _sanitize_messages(msgs: Iterable[Dict[str, str]]) -> List[Dict[str, str]]:
+    def _sanitize_messages(msgs: Iterable[dict[str, str]]) -> list[dict[str, str]]:
         return [
             {"role": m.get("role", ""), "content": strip_harmony_tokens(m.get("content", ""))}
             for m in msgs
@@ -1611,12 +1404,12 @@ async def async_prepare_reranking_messages(
 
 
 async def async_run_agent(
-    instruction: Dict[str, Any],
+    instruction: dict[str, Any],
     debug: bool = False,
-) -> tuple[List[Dict[str, str]], List[Dict[str, str]]]:
+) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
     """Async version of run_agent."""
     if not AGENT_ID:
-        raise EnvironmentError("Missing SEEKR_AGENT_ID environment variable.")
+        raise OSError("Missing SEEKR_AGENT_ID environment variable.")
 
     messages = sanitize_messages(instruction.get("messages", []))
     if not messages:
@@ -1669,8 +1462,8 @@ async def async_run_agent(
         await asyncio.sleep(1)
 
     # Retrieve trace details — spans can lag behind run completion
-    span_details: List[Any] = []
-    pydantic_messages: Optional[List[Dict[str, Any]]] = None
+    span_details: list[Any] = []
+    pydantic_messages: list[dict[str, Any]] | None = None
     for attempt in range(INFERENCE_RETRIES):
         try:
             trace = await async_call_with_retry(
@@ -1731,25 +1524,26 @@ async def async_run_agent(
         label="agents.retrieve",
     )
     system_instructions = date_message + agent_record.instructions
-    prepend_message = {
-        "role": "system",
-        "content": system_instructions
-    }
+    prepend_message = {"role": "system", "content": system_instructions}
 
     if not pydantic_messages:
         raise ValueError("No pydantic_ai messages found in trace data.")
 
     openai_messages = pydantic_ai_to_openai(pydantic_messages)
-    openai_messages = [prepend_message] + openai_messages
-    openai_messages = [openai_messages[0]] + clean_messages(openai_messages[1:])
+    openai_messages = [prepend_message, *openai_messages]
+    openai_messages = [openai_messages[0], *clean_messages(openai_messages[1:])]
 
     plan, tool_messages = extract_plan_and_tool_messages(pydantic_messages)
     tool_messages_split = split_search_tool_messages(tool_messages)
     question, answer = extract_question_and_answer(openai_messages)
     try:
         reranked_tool_messages = await async_prepare_reranking_messages(
-            reranking_prompt, question, answer,
-            tool_messages_split["file_search"], tool_messages_split["web_search"], 3,
+            reranking_prompt,
+            question,
+            answer,
+            tool_messages_split["file_search"],
+            tool_messages_split["web_search"],
+            3,
         )
     except (ValueError, Exception) as exc:
         console.log(f"[yellow]Reranking failed: {exc} — using original tool messages[/yellow]")
@@ -1771,7 +1565,9 @@ async def async_run_agent(
             conversation=final_messages,
         )
     except ValueError as exc:
-        console.log(f"[yellow]async_generate_concise_answer failed: {exc} — falling back to agent trace answer[/yellow]")
+        console.log(
+            f"[yellow]async_generate_concise_answer failed: {exc} — falling back to agent trace answer[/yellow]"
+        )
         final_answer = answer or "No answer could be generated."
 
     updated_open_messages = openai_messages.copy()
@@ -1792,7 +1588,7 @@ async def async_run_agent(
 
 async def async_main(
     args: argparse.Namespace,
-    instructions_to_run: List[Dict[str, Any]],
+    instructions_to_run: list[dict[str, Any]],
     agent_output: Path,
     cot_output: Path,
 ) -> dict:
@@ -1805,12 +1601,14 @@ async def async_main(
     progress = _make_progress()
     task_id = progress.add_task("Processing", total=total)
 
-    async def process_one(index: int, instruction: Dict[str, Any]) -> None:
+    async def process_one(index: int, instruction: dict[str, Any]) -> None:
         async with semaphore:
             try:
                 m_1, m_2 = await async_run_agent(instruction, debug=args.debug)
             except Exception as exc:
-                console.log(f"[red]async_run_agent failed on instruction {index}: {type(exc).__name__}: {exc}[/red]")
+                console.log(
+                    f"[red]async_run_agent failed on instruction {index}: {type(exc).__name__}: {exc}[/red]"
+                )
                 counters["failed"] += 1
                 progress.advance(task_id)
                 return
@@ -1819,7 +1617,9 @@ async def async_main(
             messages_m2 = {"messages": m_2}
 
             if not validate_training_row(messages_m1) or not validate_training_row(messages_m2):
-                console.log(f"[yellow]Skipping instruction {index}: training row failed validation[/yellow]")
+                console.log(
+                    f"[yellow]Skipping instruction {index}: training row failed validation[/yellow]"
+                )
                 counters["skipped"] += 1
                 progress.advance(task_id)
                 return
@@ -1833,7 +1633,10 @@ async def async_main(
             counters["success"] += 1
             progress.advance(task_id)
 
-    with Live(Group(progress, _build_stats_table(counters)), console=console, refresh_per_second=4) as live:
+    with Live(
+        Group(progress, _build_stats_table(counters)), console=console, refresh_per_second=4
+    ) as live:
+
         async def refresh_live():
             while not progress.finished:
                 live.update(Group(progress, _build_stats_table(counters)))
@@ -1842,15 +1645,15 @@ async def async_main(
         refresh_task = asyncio.create_task(refresh_live())
 
         tasks = [
-            process_one(i, inst)
-            for i, inst in enumerate(instructions_to_run)
-            if i < args.limit
+            process_one(i, inst) for i, inst in enumerate(instructions_to_run) if i < args.limit
         ]
 
         results = await asyncio.gather(*tasks, return_exceptions=True)
         for i, result in enumerate(results):
             if isinstance(result, Exception):
-                console.log(f"[red]Task {i} raised an unhandled exception: {type(result).__name__}: {result}[/red]")
+                console.log(
+                    f"[red]Task {i} raised an unhandled exception: {type(result).__name__}: {result}[/red]"
+                )
                 counters["failed"] += 1
 
         refresh_task.cancel()
@@ -1863,7 +1666,7 @@ async def async_main(
     return counters
 
 
-def _read_first_system_message(path: Path) -> Optional[str]:
+def _read_first_system_message(path: Path) -> str | None:
     """Return the first row's messages[0].content if it's a system message, else None."""
     with path.open("r", encoding="utf-8") as f:
         for line in f:
@@ -1892,70 +1695,7 @@ def _auto_generate_system_prompt(base_path: Path) -> str:
     return resp.system_prompt
 
 
-def _clean_and_dedupe_base(base_path: Path) -> Tuple[Path, Path]:
-    """Run clean_jsonl + dedupe_via_embeddings on the base. Returns
-    (cleaned_dedup_path, tmp_dir_to_remove_after_use). Caller is responsible
-    for cleaning up tmp_dir.
-    """
-    import tempfile as _tempfile
-
-    from sf_aug_harness.engine.clean import clean_jsonl
-    from sf_aug_harness.engine.dedupe import dedupe_via_embeddings
-
-    tmp_dir = Path(_tempfile.mkdtemp(prefix="sf-aug-clean-"))
-    tmp_clean = tmp_dir / "step1_clean.jsonl"
-    tmp_dedup = tmp_dir / "step2_dedup.jsonl"
-
-    clean_stats = clean_jsonl(base_path, tmp_clean)
-    console.log(
-        f"[ground-truth-pairs] clean: {clean_stats.n_original} → {clean_stats.n_after_clean} "
-        f"(multi_turn={clean_stats.n_multi_turn_dropped}, "
-        f"short={clean_stats.n_short_dropped}, "
-        f"vague={clean_stats.n_vague_dropped})"
-    )
-
-    qa_strings: List[str] = []
-    with tmp_clean.open("r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            row = json.loads(line)
-            msgs = row["messages"]
-            qa_strings.append(f"{msgs[1]['content']} {msgs[2]['content']}")
-
-    async_client = AsyncSeekrFlow(api_key=os.environ["SEEKR_API_KEY"])
-
-    async def _run_dedupe():
-        return await dedupe_via_embeddings(
-            qa_strings, async_client,
-            model="intfloat/e5-mistral-7b-instruct",
-            threshold=0.92,
-            batch_size=64,
-            concurrency=10,
-            checkpoint_path=tmp_dir / "dedupe_checkpoint.pkl",
-        )
-
-    dedupe_stats = asyncio.run(_run_dedupe())
-    console.log(
-        f"[ground-truth-pairs] dedup: {dedupe_stats.n_input} → {dedupe_stats.n_kept} "
-        f"(dropped {dedupe_stats.n_dropped} at threshold 0.92)"
-    )
-
-    keep = set(dedupe_stats.keep_indices)
-    with tmp_clean.open("r", encoding="utf-8") as f_in, tmp_dedup.open("w", encoding="utf-8") as f_out:
-        i = 0
-        for line in f_in:
-            if not line.strip():
-                continue
-            if i in keep:
-                f_out.write(line)
-            i += 1
-
-    return tmp_dedup, tmp_dir
-
-
-def _load_seed_items(seed_path: Path) -> List[Dict[str, Any]]:
+def _load_seed_items(seed_path: Path) -> list[dict[str, Any]]:
     """Load GT seed records from either JSON or JSONL.
 
     Accepts three shapes:
@@ -1963,25 +1703,37 @@ def _load_seed_items(seed_path: Path) -> List[Dict[str, Any]]:
       - JSON array of records ([{...}, {...}, ...])
       - JSONL with one record per line
     """
-    text = seed_path.read_text(encoding="utf-8").strip()
-    if not text:
-        return []
-    if text[0] in ("{", "["):
-        try:
-            obj = json.loads(text)
-            if isinstance(obj, dict) and isinstance(obj.get("questions"), list):
-                return obj["questions"]
-            if isinstance(obj, list):
-                return obj
-        except json.JSONDecodeError:
-            pass  # fall through to JSONL
-    items: List[Dict[str, Any]] = []
-    for line in text.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        items.append(json.loads(line))
-    return items
+    return list(load_seed_file(seed_path))
+
+
+def _normalized_seed_question(text: str) -> str:
+    """Normalize a seed question for exact holdout checks."""
+    return " ".join(text.strip().casefold().split())
+
+
+def _seed_question_keys(items: Iterable[dict[str, Any]]) -> set[str]:
+    return {
+        key for item in items if (key := _normalized_seed_question(str(item.get("question") or "")))
+    }
+
+
+def _is_zero_expansion(args: argparse.Namespace) -> bool:
+    return (
+        args.in_domain_density == 0
+        and args.adjacent_density == 0
+        and args.oos_density == 0
+        and args.fresh_oos == 0
+    )
+
+
+def _row_user_question_key(row: dict[str, Any]) -> str | None:
+    messages = row.get("messages")
+    if not isinstance(messages, list):
+        return None
+    for message in messages:
+        if isinstance(message, dict) and message.get("role") == "user":
+            return _normalized_seed_question(str(message.get("content") or ""))
+    return None
 
 
 def _expand_seed(
@@ -1992,14 +1744,13 @@ def _expand_seed(
     adjacent_density: int = 100,
     oos_density: int = 40,
     fresh_oos: int = 200,
-) -> Tuple[Path, Path]:
+) -> tuple[Path, Path]:
     """Wrap each GT seed row as JSON, then shell out to
     the package paraphrase generator to expand each row into paraphrased Q-A pairs.
 
-    Each seed row is expected to be the GT schema:
-        {"test_id": "...", "domain": "in-domain"|"adjacent-domain"|"out-of-domain",
-         "question": "...", "ground_truth": "...", "key_facts": [...],
-         "grading_notes": "..."}
+    Each seed row is normalized to the GT schema. ``domain`` and ``question``
+    are always required; ``ground_truth`` and ``key_facts`` are required for
+    in-domain and adjacent-domain rows.
 
     Accepts the seed file as either JSON ({questions: [...]} or [...]) or
     JSONL (one record per line); see _load_seed_items.
@@ -2013,6 +1764,14 @@ def _expand_seed(
     tmp_dir = Path(_tempfile.mkdtemp(prefix="sf-aug-"))
     tmp_output_dir = tmp_dir / "out"
     tmp_output_dir.mkdir()
+
+    if in_domain_density == 0 and adjacent_density == 0 and oos_density == 0 and fresh_oos == 0:
+        empty = tmp_output_dir / "empty.jsonl"
+        empty.write_text("")
+        console.log(
+            "[ground-truth-pairs] all expansion densities are zero; skipping paraphrase generation"
+        )
+        return empty, tmp_dir
 
     if not items:
         empty = tmp_output_dir / "empty.jsonl"
@@ -2029,14 +1788,23 @@ def _expand_seed(
     )
 
     cmd = [
-        sys.executable, "-m", "sf_aug_harness.engine.build_gt_aug",
-        "--gt-path", str(tmp_gt_json),
-        "--output-dir", str(tmp_output_dir),
-        "--model", paraphrase_model,
-        "--in-domain-density", str(in_domain_density),
-        "--adjacent-density", str(adjacent_density),
-        "--oos-density", str(oos_density),
-        "--fresh-oos", str(fresh_oos),
+        sys.executable,
+        "-m",
+        "sf_aug_harness.engine.build_gt_aug",
+        "--gt-path",
+        str(tmp_gt_json),
+        "--output-dir",
+        str(tmp_output_dir),
+        "--model",
+        paraphrase_model,
+        "--in-domain-density",
+        str(in_domain_density),
+        "--adjacent-density",
+        str(adjacent_density),
+        "--oos-density",
+        str(oos_density),
+        "--fresh-oos",
+        str(fresh_oos),
     ]
     result = subprocess.run(cmd)
     if result.returncode != 0:
@@ -2053,264 +1821,19 @@ def _expand_seed(
     return augmented_files[-1], tmp_dir
 
 
-def ground_truth_pairs_main(args: argparse.Namespace) -> int:
-    """Ground-truth-pairs workflow: clean base + seed merge with system-prompt resolution.
-
-    Reads --base-input and --ground-truth-pairs (both JSONL with `messages` rows),
-    cleans+dedupes the base (unless --skip-clean), resolves a system prompt
-    (explicit --system-prompt or auto-generated from base row 0), applies it
-    to every merged row, and writes the combined dataset to --output. Skips
-    the agent-trace flow entirely.
-    """
-    import shutil as _shutil
-
-    if not args.base_input:
-        console.log("[red]--base-input is required when --ground-truth-pairs is set[/red]")
-        return 1
-    _emit_stage(args, "Setting up", message="validating inputs")
-    base_path = Path(args.base_input)
-    seed_path = Path(args.ground_truth_pairs)
-    output_path = Path(args.output)
-
-    if not base_path.exists():
-        console.log(f"[red]--base-input not found: {base_path}[/red]")
-        return 1
-    if not seed_path.exists():
-        console.log(f"[red]--ground-truth-pairs not found: {seed_path}[/red]")
-        return 1
-
-    # System prompt resolution always uses the *original* base (its row-0 system
-    # message is the input to generate_system_prompt). Cleaning happens later.
-    if args.system_prompt is not None:
-        system_prompt = args.system_prompt
-        console.log(f"[ground-truth-pairs] using --system-prompt ({len(system_prompt)} chars)")
-    else:
-        system_prompt = _auto_generate_system_prompt(base_path)
-        console.log(f"[ground-truth-pairs] auto-generated system prompt via "
-                    f"generate_system_prompt() ({len(system_prompt)} chars)")
-
-    cleanup_dirs: List[Path] = []
-    try:
-        if args.skip_clean:
-            _emit_stage(args, "Cleaning base", message="skipped clean and dedupe")
-            console.log("[ground-truth-pairs] --skip-clean: using base file as-is "
-                        "(no clean+embedding-dedup)")
-            merge_base_path = base_path
-        else:
-            _emit_stage(args, "Cleaning base", message="cleaning and deduplicating base dataset")
-            merge_base_path, clean_dir = _clean_and_dedupe_base(base_path)
-            cleanup_dirs.append(clean_dir)
-
-        _emit_stage(args, "Expanding", message="generating paraphrased ground-truth rows")
-        expanded_seed_path, expand_dir = _expand_seed(
-            seed_path,
-            paraphrase_model=args.paraphrase_model,
-            in_domain_density=args.in_domain_density,
-            adjacent_density=args.adjacent_density,
-            oos_density=args.oos_density,
-            fresh_oos=args.fresh_oos,
-        )
-        cleanup_dirs.append(expand_dir)
-
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = output_path.with_suffix(output_path.suffix + ".tmp")
-        n_base = 0
-        n_seed = 0
-        try:
-            with tmp_path.open("w", encoding="utf-8") as f_out:
-                for src, label in [(merge_base_path, "base"), (expanded_seed_path, "seed")]:
-                    with src.open("r", encoding="utf-8") as f_in:
-                        for line in f_in:
-                            line = line.rstrip("\n")
-                            if not line:
-                                continue
-                            row = json.loads(line)
-                            messages = row.get("messages", [])
-                            if messages and messages[0].get("role") == "system":
-                                messages[0]["content"] = system_prompt
-                            else:
-                                row["messages"] = [{"role": "system", "content": system_prompt}] + messages
-                            f_out.write(json.dumps(row, ensure_ascii=False) + "\n")
-                            if label == "base":
-                                n_base += 1
-                            else:
-                                n_seed += 1
-            os.replace(tmp_path, output_path)
-        except BaseException:
-            tmp_path.unlink(missing_ok=True)
-            raise
-
-        n_total = n_base + n_seed
-        print()
-        print("[ground-truth-pairs] augmented dataset written:")
-        print(f"  path:  {output_path.resolve()}")
-        print(f"  rows:  {n_total:,}  (base={n_base:,} + expanded_seed={n_seed:,})")
-        _emit_stage(args, "Done", counter=f"{n_total}", message=f"wrote {output_path}")
-        return 0
-    finally:
-        for d in cleanup_dirs:
-            _shutil.rmtree(d, ignore_errors=True)
-
-
-def contestations_main(args: argparse.Namespace) -> int:
-    """Contestations → corrected GT seed → Stage 2.
-
-    Stage 1: load {q, ft_output, contestation, domain} triples; materialize a
-    retrieval-equipped judge agent inheriting the drafter's vector DB; run
-    best-of-N drafts → mechanical key_facts gate → judge fact-check → revise
-    loop; write <output>.corrected_seed.jsonl in GT schema.
-
-    Stage 2: hand the corrected_seed.jsonl off to ground_truth_pairs_main
-    (existing clean+dedup+paraphrase+merge pipeline) by mutating
-    args.ground_truth_pairs to the seed path, then calling
-    ground_truth_pairs_main(args).
-
-    Returns the exit code of Stage 2 (or non-zero on Stage 1 failure).
-    """
-    if not args.base_input:
-        console.log("[red]--base-input is required when --contestations is set[/red]")
-        return 1
-    if not args.agent_id:
-        console.log("[red]--agent-id is required when --contestations is set[/red]")
-        return 1
-
-    _emit_stage(args, "Setting up", message="validating contestations and configuring judge")
-    contestations_path = Path(args.contestations)
-    if not contestations_path.exists():
-        console.log(f"[red]--contestations not found: {contestations_path}[/red]")
-        return 1
-
-    output_path = Path(args.output)
-    seed_path = output_path.with_suffix(".corrected_seed.jsonl")
-
-    from sf_aug_harness.engine.contestations import ContestationsConfig, run_contestations
-
-    cfg = ContestationsConfig(
-        drafter_agent_id=args.agent_id,
-        judge_model=args.judge_model,
-        judge_top_k=args.judge_top_k,
-        draft_candidates=args.draft_candidates,
-        max_revisions=args.max_revisions,
-        judge_retries=args.judge_retries,
-        judge_reasoning_effort=args.judge_reasoning_effort,
-        judge_deploy_timeout_sec=args.judge_deploy_timeout,
-        concurrency=args.concurrency,
-        async_mode=args.async_mode,
-    )
-
-    sync_client = get_seekr_client()
-    async_client = get_async_seekr_client()
-    console.log(
-        f"[contestations] starting Stage 1 with drafter={args.agent_id}, "
-        f"judge={args.judge_model}, candidates={args.draft_candidates}, "
-        f"max_revisions={args.max_revisions}"
-    )
-    _emit_stage(args, "Drafting", message="running contestations correction stage")
-    report = run_contestations(contestations_path, output_path, cfg, sync_client, async_client)
-    console.log(
-        f"[contestations] Stage 1 complete: ok={report.n_ok}, "
-        f"degraded={report.n_degraded}, judge_unavailable={report.n_judge_unavailable}, "
-        f"skipped={report.n_skipped}. seed: {seed_path}"
-    )
-
-    # Chain into Stage 2: mutate args to point ground_truth_pairs_main at the seed.
-    args.ground_truth_pairs = str(seed_path)
-    _emit_stage(args, "Improving", message="corrected seed ready for augmentation")
-    console.log("[contestations] chaining into Stage 2 (ground_truth_pairs_main)...")
-    return ground_truth_pairs_main(args)
-
-
-def run_ground_truth_pairs(
-    *,
-    base_input: str | Path,
-    ground_truth_pairs: str | Path,
-    output: str | Path,
-    system_prompt: str | None = None,
-    skip_clean: bool = False,
-    paraphrase_model: str = "openai/gpt-oss-120b",
-    in_domain_density: int = 100,
-    adjacent_density: int = 100,
-    oos_density: int = 40,
-    fresh_oos: int = 200,
-    on_stage: OnStage | None = None,
-) -> int:
-    """Run ground-truth augmentation from importable code."""
-    args = _default_args(
-        base_input=str(base_input),
-        ground_truth_pairs=str(ground_truth_pairs),
-        output=str(output),
-        system_prompt=system_prompt,
-        skip_clean=skip_clean,
-        paraphrase_model=paraphrase_model,
-        in_domain_density=in_domain_density,
-        adjacent_density=adjacent_density,
-        oos_density=oos_density,
-        fresh_oos=fresh_oos,
-        on_stage=on_stage,
-    )
-    return ground_truth_pairs_main(args)
-
-
-def run_contestations(
-    *,
-    base_input: str | Path,
-    agent_id: str,
-    contestations: str | Path,
-    output: str | Path,
-    system_prompt: str | None = None,
-    skip_clean: bool = False,
-    paraphrase_model: str = "openai/gpt-oss-120b",
-    in_domain_density: int = 100,
-    adjacent_density: int = 100,
-    oos_density: int = 40,
-    fresh_oos: int = 200,
-    judge_model: str = "Qwen/Qwen2.5-72B-Instruct",
-    judge_top_k: int | None = None,
-    draft_candidates: int = 3,
-    max_revisions: int = 5,
-    judge_retries: int = 5,
-    judge_deploy_timeout: int = 600,
-    judge_reasoning_effort: str = "performance_optimized",
-    concurrency: int = 5,
-    async_mode: bool = False,
-    on_stage: OnStage | None = None,
-) -> int:
-    """Run contestations augmentation from importable code."""
-    args = _default_args(
-        base_input=str(base_input),
-        agent_id=agent_id,
-        contestations=str(contestations),
-        output=str(output),
-        system_prompt=system_prompt,
-        skip_clean=skip_clean,
-        paraphrase_model=paraphrase_model,
-        in_domain_density=in_domain_density,
-        adjacent_density=adjacent_density,
-        oos_density=oos_density,
-        fresh_oos=fresh_oos,
-        judge_model=judge_model,
-        judge_top_k=judge_top_k,
-        draft_candidates=draft_candidates,
-        max_revisions=max_revisions,
-        judge_retries=judge_retries,
-        judge_deploy_timeout=judge_deploy_timeout,
-        judge_reasoning_effort=judge_reasoning_effort,
-        concurrency=concurrency,
-        async_mode=async_mode,
-        on_stage=on_stage,
-    )
-    return contestations_main(args)
-
-
-def run_agent_trace(args: argparse.Namespace, *, argv: list[str] | None = None) -> int:
-    """Run Mode 3 agent-trace capture from parsed arguments."""
-    global AGENT_ID, MODEL, USE_OPTIM_PROMPTS, INFERENCE_TIMEOUT, INFERENCE_RETRIES, SEARCH_MODE, CGFT_FORMAT
+def run_agent_trace(args: Any, *, argv: list[str] | None = None) -> int:
+    """Run dormant Mode 3 agent-trace capture from a caller-provided args object."""
+    global \
+        AGENT_ID, \
+        MODEL, \
+        USE_OPTIM_PROMPTS, \
+        INFERENCE_TIMEOUT, \
+        INFERENCE_RETRIES, \
+        SEARCH_MODE, \
+        CGFT_FORMAT
 
     if not args.agent_id:
-        console.log(
-            "[red]--agent-id is required unless --contestations or "
-            "--ground-truth-pairs is set[/red]"
-        )
+        console.log("[red]agent_id is required for dormant agent-trace runs[/red]")
         return 2
     _emit_stage(args, "Setting up", message="loading instructions and configuring agent trace run")
     AGENT_ID = args.agent_id
@@ -2321,7 +1844,9 @@ def run_agent_trace(args: argparse.Namespace, *, argv: list[str] | None = None) 
     # If --cgft-format is set without explicit --search-mode, auto-set to "file".
     user_set_search_mode = "--search-mode" in (argv if argv is not None else sys.argv[1:])
     if CGFT_FORMAT and user_set_search_mode and args.search_mode != "file":
-        console.log("[red]--cgft-format requires --search-mode file. CGFT format only supports file search.[/red]")
+        console.log(
+            "[red]--cgft-format requires --search-mode file. CGFT format only supports file search.[/red]"
+        )
         return 2
     SEARCH_MODE = "file" if CGFT_FORMAT else args.search_mode
     INFERENCE_TIMEOUT = args.inference_timeout
@@ -2332,22 +1857,23 @@ def run_agent_trace(args: argparse.Namespace, *, argv: list[str] | None = None) 
     cot_output = Path(args.cot_output)
 
     if not instructions_path.exists():
-        raise FileNotFoundError(
-            f"Expected instructions file missing: {instructions_path}"
-        )
+        raise FileNotFoundError(f"Expected instructions file missing: {instructions_path}")
 
     all_instructions = load_instructions(instructions_path)
 
     if args.sample > 0:
         # Filter out questions already completed in previous runs
         already_done = load_completed_questions(agent_output, cot_output)
-        console.log(f"[yellow]Found {len(already_done)} already-completed questions in output files[/yellow]")
+        console.log(
+            f"[yellow]Found {len(already_done)} already-completed questions in output files[/yellow]"
+        )
 
         available = [
-            inst for inst in all_instructions
-            if extract_user_question(inst) not in already_done
+            inst for inst in all_instructions if extract_user_question(inst) not in already_done
         ]
-        console.log(f"[yellow]{len(available)} new questions available out of {len(all_instructions)} total[/yellow]")
+        console.log(
+            f"[yellow]{len(available)} new questions available out of {len(all_instructions)} total[/yellow]"
+        )
 
         sample_size = min(args.sample, len(available))
         if sample_size == 0:
@@ -2355,7 +1881,9 @@ def run_agent_trace(args: argparse.Namespace, *, argv: list[str] | None = None) 
             return
         random.Random(args.sample_seed).shuffle(available)
         instructions_to_run = available[:sample_size]
-        console.log(f"[yellow]Sampled {len(instructions_to_run)} questions (seed={args.sample_seed})[/yellow]")
+        console.log(
+            f"[yellow]Sampled {len(instructions_to_run)} questions (seed={args.sample_seed})[/yellow]"
+        )
     else:
         instructions_to_run = all_instructions
         agent_entries = count_lines(agent_output)
@@ -2374,11 +1902,18 @@ def run_agent_trace(args: argparse.Namespace, *, argv: list[str] | None = None) 
     t0 = time.monotonic()
 
     if args.async_mode:
-        _emit_stage(args, "Querying agent", counter=f"0/{total}", message="processing questions asynchronously")
+        _emit_stage(
+            args,
+            "Querying agent",
+            counter=f"0/{total}",
+            message="processing questions asynchronously",
+        )
         counters = asyncio.run(async_main(args, instructions_to_run, agent_output, cot_output))
         elapsed = time.monotonic() - t0
         console.print(_summary_panel(counters, elapsed, args))
-        _emit_stage(args, "Done", counter=str(counters["success"]), message="agent trace run complete")
+        _emit_stage(
+            args, "Done", counter=str(counters["success"]), message="agent trace run complete"
+        )
         return 0
 
     counters = {"success": 0, "failed": 0, "skipped": 0}
@@ -2391,7 +1926,9 @@ def run_agent_trace(args: argparse.Namespace, *, argv: list[str] | None = None) 
             try:
                 m_1, m_2 = run_agent(instruction, debug=args.debug)
             except Exception as exc:
-                console.log(f"[red]run_agent failed on instruction {index}: {type(exc).__name__}: {exc}[/red]")
+                console.log(
+                    f"[red]run_agent failed on instruction {index}: {type(exc).__name__}: {exc}[/red]"
+                )
                 counters["failed"] += 1
                 progress.advance(task_id)
                 continue
@@ -2400,7 +1937,9 @@ def run_agent_trace(args: argparse.Namespace, *, argv: list[str] | None = None) 
             messages_m2 = {"messages": m_2}
 
             if not validate_training_row(messages_m1) or not validate_training_row(messages_m2):
-                console.log(f"[yellow]Skipping instruction {index}: training row failed validation[/yellow]")
+                console.log(
+                    f"[yellow]Skipping instruction {index}: training row failed validation[/yellow]"
+                )
                 counters["skipped"] += 1
                 progress.advance(task_id)
                 continue
@@ -2419,33 +1958,3 @@ def run_agent_trace(args: argparse.Namespace, *, argv: list[str] | None = None) 
     console.print(_summary_panel(counters, elapsed, args))
     _emit_stage(args, "Done", counter=str(counters["success"]), message="agent trace run complete")
     return 0
-
-
-def dispatch_args(args: argparse.Namespace, *, argv: list[str] | None = None) -> int:
-    """Dispatch parsed CLI/TUI arguments to a public augmentation mode."""
-    if args.contestations and args.ground_truth_pairs:
-        console.log(
-            "[red]--contestations and --ground-truth-pairs are mutually "
-            "exclusive. Pick one.[/red]"
-        )
-        return 2
-
-    if args.contestations:
-        return contestations_main(args)
-
-    if args.ground_truth_pairs:
-        return ground_truth_pairs_main(args)
-
-    console.log(
-        "[red]No supported augmentation mode selected. Pass "
-        "--ground-truth-pairs or --contestations.[/red]"
-    )
-    return 2
-
-
-def main() -> None:
-    args = parse_args()
-    sys.exit(dispatch_args(args, argv=sys.argv[1:]))
-
-if __name__ == "__main__":
-    main()

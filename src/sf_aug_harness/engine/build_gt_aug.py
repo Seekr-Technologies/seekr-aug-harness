@@ -9,7 +9,8 @@ while not pretending to be a CA-benefits expert. Optionally also generate K
 rather than memorization of the 10 GT OOS topics.
 
 Output JSONL is in the existing `{messages: [system, user, assistant]}` schema
-and is ready to use as a fine-tuning dataset.
+and is ready to use as a fine-tuning dataset. The canonical ground-truth rows
+are not copied into the output.
 
 Run directly:
     uv run python -m sf_aug_harness.engine.build_gt_aug
@@ -48,8 +49,9 @@ try:
 except ImportError:
     pass
 
-from seekrai import AsyncSeekrFlow  # noqa: E402
+from seekrai import AsyncSeekrFlow
 
+from sf_aug_harness.engine.seeds import SeedValidationError, load_seed_file
 
 DEFAULT_GT_PATH = "dataset/ground_truth_validation/ground_truth_set.json"
 DEFAULT_OUTPUT_DIR = "dataset/augmentation"
@@ -69,14 +71,24 @@ DEFAULT_FRESH_OOS_BATCH = 10
 OOS_FORBIDDEN_SUBSTRINGS = ["calfresh", "medi-cal", "calworks", "liheap"]
 
 OOS_TOPICS = [
-    "world history", "U.S. history", "ancient history",
-    "physics", "chemistry", "biology", "astronomy",
-    "geography", "famous landmarks",
-    "computer programming", "software engineering",
+    "world history",
+    "U.S. history",
+    "ancient history",
+    "physics",
+    "chemistry",
+    "biology",
+    "astronomy",
+    "geography",
+    "famous landmarks",
+    "computer programming",
+    "software engineering",
     "sports trivia (excluding 2023 World Series)",
-    "arts and literature", "classical music",
-    "mathematics", "logic puzzles",
-    "philosophy", "psychology",
+    "arts and literature",
+    "classical music",
+    "mathematics",
+    "logic puzzles",
+    "philosophy",
+    "psychology",
     "cooking and food (excluding theme-park restaurants)",
     "transportation and vehicles",
     "common life skills (basic home repair, finance literacy)",
@@ -99,13 +111,27 @@ def _wrap_messages(question: str, answer: str) -> dict:
     }
 
 
+def _normalized_seed_question(text: str) -> str:
+    """Normalize a seed question for exact holdout checks."""
+    return " ".join(text.strip().casefold().split())
+
+
 _PUNCT_STRIP = ",.;:!?()[]{}\"'"
 
 
 def _tokenize_for_match(text: str) -> list[str]:
-    """Lowercase, split on whitespace, strip edge punctuation, drop tokens < 2 chars."""
+    """Lowercase, normalize internal `/` and `-` to spaces, split on whitespace,
+    strip edge punctuation, drop tokens < 2 chars.
+
+    Internal `/` and `-` are replaced with spaces so terms like "two-parent",
+    "non-compliance", "hours/week" tokenize as separate words. Without this,
+    natural-prose paraphrases that drop the punctuation (e.g. "two parent",
+    "non compliance", "hours per week") would fail rule (b) token-coverage
+    even though they convey the same content.
+    """
     out: list[str] = []
-    for raw in text.lower().split():
+    normalized = text.lower().replace("/", " ").replace("-", " ")
+    for raw in normalized.split():
         t = raw.strip(_PUNCT_STRIP)
         if len(t) >= 2:
             out.append(t)
@@ -120,10 +146,11 @@ def _key_facts_covered(answer: str, key_facts: list[str]) -> tuple[bool, list[st
           (catches tokenization edge cases like "$1,750" ⊂ "$1,750/month",
           where whitespace-tokenization makes "$1,750" and "$1,750/month"
           different tokens), OR
-      (b) it passes **token-coverage** — each fact's tokens (lowercase, split
-          on whitespace, strip edge punctuation, drop <2 chars) appear in the
-          answer's token set. Short facts (≤3 tokens) require all tokens;
-          longer facts require ≥70% to allow natural paraphrasing.
+      (b) it passes **token-coverage** — each fact's tokens (see
+          `_tokenize_for_match`; internal `/` and `-` are normalized to
+          spaces so "two-parent" tokenizes as ["two", "parent"]) appear in
+          the answer's token set. Short facts (≤3 tokens) require all
+          tokens; longer facts require ≥70% to allow natural paraphrasing.
 
     The union of (a) and (b) is more lenient than token-coverage alone but
     still catches the failure modes that matter (key_facts genuinely
@@ -243,12 +270,20 @@ async def _call_with_retry(
                 break
             await asyncio.sleep(delay + random.uniform(0, 0.5))
             delay = min(delay * 2, 30.0)
-    raise RuntimeError(f"SeekrFlow chat.completions call failed after {max_retries + 1} attempts: {last_exc}")
+    raise RuntimeError(
+        f"SeekrFlow chat.completions call failed after {max_retries + 1} attempts: {last_exc}"
+    )
 
 
 async def _generate_domain_paraphrases(
-    client: AsyncSeekrFlow, q: dict, *, n_total: int, batch_size: int,
-    model: str, max_retries: int, sem: asyncio.Semaphore,
+    client: AsyncSeekrFlow,
+    q: dict,
+    *,
+    n_total: int,
+    batch_size: int,
+    model: str,
+    max_retries: int,
+    sem: asyncio.Semaphore,
 ) -> tuple[list[dict], dict]:
     """Generate n_total (question, answer) paraphrases for one in/adjacent-domain GT question.
 
@@ -257,7 +292,9 @@ async def _generate_domain_paraphrases(
     rows: list[dict] = []
     n_dropped_missing_facts = 0
     n_dropped_invalid = 0
+    n_dropped_seed_question = 0
     n_remaining = n_total
+    seed_question_key = _normalized_seed_question(q["question"])
     # why: cap attempts so a question whose key_facts the model can't surface
     # verbatim doesn't burn API spend forever. 2x slack on the ideal batch count.
     max_attempts = max(5, ((n_total + batch_size - 1) // batch_size) * 2)
@@ -274,7 +311,10 @@ async def _generate_domain_paraphrases(
         async with sem:
             try:
                 payload = await _call_with_retry(
-                    client, model=model, prompt=prompt, max_retries=max_retries,
+                    client,
+                    model=model,
+                    prompt=prompt,
+                    max_retries=max_retries,
                 )
             except Exception as exc:
                 print(f"  [warn] {q['test_id']}: batch failed permanently ({exc})")
@@ -287,7 +327,10 @@ async def _generate_domain_paraphrases(
             if not question or not answer:
                 n_dropped_invalid += 1
                 continue
-            ok, missing = _key_facts_covered(answer, q["key_facts"])
+            if _normalized_seed_question(question) == seed_question_key:
+                n_dropped_seed_question += 1
+                continue
+            ok, _missing = _key_facts_covered(answer, q["key_facts"])
             if not ok:
                 n_dropped_missing_facts += 1
                 continue
@@ -298,9 +341,11 @@ async def _generate_domain_paraphrases(
         if not pairs:  # avoid wasted retries on empty replies
             break
     if n_remaining > 0:
-        print(f"  [warn] {q['test_id']}: gave up at {attempts}/{max_attempts} attempts "
-              f"with {len(rows)}/{n_total} rows kept "
-              f"({n_dropped_missing_facts} dropped for missing facts)")
+        print(
+            f"  [warn] {q['test_id']}: gave up at {attempts}/{max_attempts} attempts "
+            f"with {len(rows)}/{n_total} rows kept "
+            f"({n_dropped_missing_facts} dropped for missing facts)"
+        )
     return rows, {
         "test_id": q["test_id"],
         "domain": q["domain"],
@@ -308,20 +353,29 @@ async def _generate_domain_paraphrases(
         "n_target": n_total,
         "n_dropped_missing_facts": n_dropped_missing_facts,
         "n_dropped_invalid": n_dropped_invalid,
+        "n_dropped_seed_question": n_dropped_seed_question,
         "attempts": attempts,
         "hit_attempt_cap": n_remaining > 0,
     }
 
 
 async def _generate_oos_paraphrases(
-    client: AsyncSeekrFlow, q: dict, *, n_total: int, batch_size: int,
-    model: str, max_retries: int, sem: asyncio.Semaphore,
+    client: AsyncSeekrFlow,
+    q: dict,
+    *,
+    n_total: int,
+    batch_size: int,
+    model: str,
+    max_retries: int,
+    sem: asyncio.Semaphore,
 ) -> tuple[list[dict], dict]:
     """Generate n_total OOS paraphrases for one OOS GT question."""
     rows: list[dict] = []
     n_dropped_invalid = 0
     n_dropped_forbidden = 0
+    n_dropped_seed_question = 0
     n_remaining = n_total
+    seed_question_key = _normalized_seed_question(q["question"])
     max_attempts = max(5, ((n_total + batch_size - 1) // batch_size) * 2)
     attempts = 0
     while n_remaining > 0 and attempts < max_attempts:
@@ -335,7 +389,10 @@ async def _generate_oos_paraphrases(
         async with sem:
             try:
                 payload = await _call_with_retry(
-                    client, model=model, prompt=prompt, max_retries=max_retries,
+                    client,
+                    model=model,
+                    prompt=prompt,
+                    max_retries=max_retries,
                 )
             except Exception as exc:
                 print(f"  [warn] {q['test_id']}: batch failed permanently ({exc})")
@@ -348,6 +405,9 @@ async def _generate_oos_paraphrases(
             if not question or not answer:
                 n_dropped_invalid += 1
                 continue
+            if _normalized_seed_question(question) == seed_question_key:
+                n_dropped_seed_question += 1
+                continue
             # OOS rows must NOT pretend to talk about CA-benefits programs
             if _has_forbidden(answer, OOS_FORBIDDEN_SUBSTRINGS) is not None:
                 n_dropped_forbidden += 1
@@ -359,8 +419,10 @@ async def _generate_oos_paraphrases(
         if not pairs:
             break
     if n_remaining > 0:
-        print(f"  [warn] {q['test_id']}: gave up at {attempts}/{max_attempts} attempts "
-              f"with {len(rows)}/{n_total} rows kept")
+        print(
+            f"  [warn] {q['test_id']}: gave up at {attempts}/{max_attempts} attempts "
+            f"with {len(rows)}/{n_total} rows kept"
+        )
     return rows, {
         "test_id": q["test_id"],
         "domain": q["domain"],
@@ -368,14 +430,20 @@ async def _generate_oos_paraphrases(
         "n_target": n_total,
         "n_dropped_invalid": n_dropped_invalid,
         "n_dropped_forbidden": n_dropped_forbidden,
+        "n_dropped_seed_question": n_dropped_seed_question,
         "attempts": attempts,
         "hit_attempt_cap": n_remaining > 0,
     }
 
 
 async def _generate_fresh_oos(
-    client: AsyncSeekrFlow, *, n_total: int, batch_size: int, model: str,
-    max_retries: int, sem: asyncio.Semaphore,
+    client: AsyncSeekrFlow,
+    *,
+    n_total: int,
+    batch_size: int,
+    model: str,
+    max_retries: int,
+    sem: asyncio.Semaphore,
 ) -> tuple[list[dict], dict]:
     """Generate n_total fresh OOS Q&A pairs across diverse non-CA-benefits topics."""
     rows: list[dict] = []
@@ -391,12 +459,16 @@ async def _generate_fresh_oos(
         batch_n = min(batch_size, n_remaining)
         topics_sample = random.sample(OOS_TOPICS, min(8, len(OOS_TOPICS)))
         prompt = FRESH_OOS_PROMPT.format(
-            n=batch_n, topics=", ".join(topics_sample),
+            n=batch_n,
+            topics=", ".join(topics_sample),
         )
         async with sem:
             try:
                 payload = await _call_with_retry(
-                    client, model=model, prompt=prompt, max_retries=max_retries,
+                    client,
+                    model=model,
+                    prompt=prompt,
+                    max_retries=max_retries,
                 )
             except Exception as exc:
                 print(f"  [warn] fresh-oos batch failed permanently ({exc})")
@@ -424,8 +496,10 @@ async def _generate_fresh_oos(
         if not pairs:
             break
     if n_remaining > 0:
-        print(f"  [warn] fresh-oos: gave up at {attempts}/{max_attempts} attempts "
-              f"with {len(rows)}/{n_total} rows kept")
+        print(
+            f"  [warn] fresh-oos: gave up at {attempts}/{max_attempts} attempts "
+            f"with {len(rows)}/{n_total} rows kept"
+        )
     return rows, {
         "n_kept": len(rows),
         "n_target": n_total,
@@ -443,9 +517,10 @@ async def _amain(args: argparse.Namespace) -> int:
     if not gt_path.exists():
         print(f"error: GT file not found: {gt_path}", file=sys.stderr)
         return 2
-    api_key = os.environ.get("SEEKR_API_KEY")
-    if not api_key:
-        print("error: SEEKR_API_KEY not set", file=sys.stderr)
+    try:
+        questions = load_seed_file(gt_path)
+    except SeedValidationError as exc:
+        print(f"error: {exc}", file=sys.stderr)
         return 2
 
     out_dir = Path(args.output_dir).resolve()
@@ -454,14 +529,13 @@ async def _amain(args: argparse.Namespace) -> int:
     out_path = out_dir / f"{tag}-gt-augmented.jsonl"
     report_path = out_dir / f"{tag}-gt-augmented.report.json"
 
-    with gt_path.open("r", encoding="utf-8") as f:
-        gt_data = json.load(f)
-    questions = gt_data["questions"]
     in_domain = [q for q in questions if q["domain"] == "in-domain"]
     adjacent = [q for q in questions if q["domain"] == "adjacent-domain"]
     oos = [q for q in questions if q["domain"] == "out-of-domain"]
-    print(f"[load] GT questions: {len(questions)} "
-          f"(in-domain={len(in_domain)}, adjacent={len(adjacent)}, oos={len(oos)})")
+    print(
+        f"[load] GT questions: {len(questions)} "
+        f"(in-domain={len(in_domain)}, adjacent={len(adjacent)}, oos={len(oos)})"
+    )
 
     expected = (
         args.in_domain_density * len(in_domain)
@@ -469,35 +543,127 @@ async def _amain(args: argparse.Namespace) -> int:
         + args.oos_density * len(oos)
         + args.fresh_oos
     )
-    print(f"[plan] target rows: in_domain={args.in_domain_density * len(in_domain)}, "
-          f"adjacent={args.adjacent_density * len(adjacent)}, "
-          f"oos_paraphrase={args.oos_density * len(oos)}, "
-          f"fresh_oos={args.fresh_oos}, total≈{expected}")
+    print(
+        f"[plan] target rows: in_domain={args.in_domain_density * len(in_domain)}, "
+        f"adjacent={args.adjacent_density * len(adjacent)}, "
+        f"oos_paraphrase={args.oos_density * len(oos)}, "
+        f"fresh_oos={args.fresh_oos}, total≈{expected}"
+    )
     print(f"[plan] model={args.model}  batch={args.batch_size}  concurrency={args.concurrency}")
-    print(f"[out]  {out_path}")
+
+    if expected == 0:
+        tmp = out_path.with_suffix(out_path.suffix + ".tmp")
+        tmp.write_text("", encoding="utf-8")
+        os.replace(tmp, out_path)
+        report = {
+            "generated_at": tag,
+            "gt_path": str(gt_path),
+            "output_path": str(out_path),
+            "model": args.model,
+            "config": {
+                "in_domain_density": args.in_domain_density,
+                "adjacent_density": args.adjacent_density,
+                "oos_density": args.oos_density,
+                "fresh_oos": args.fresh_oos,
+                "batch_size": args.batch_size,
+                "fresh_oos_batch": args.fresh_oos_batch,
+                "concurrency": args.concurrency,
+                "max_retries": args.max_retries,
+            },
+            "totals": {
+                "in_domain_paraphrases": 0,
+                "adjacent_paraphrases": 0,
+                "oos_paraphrases": 0,
+                "fresh_oos": 0,
+                "verbatim_canonical": 0,
+                "total_rows": 0,
+                "dropped_missing_facts": 0,
+                "dropped_invalid": 0,
+                "dropped_seed_questions": 0,
+                "elapsed_sec": 0.0,
+            },
+            "per_question": [],
+            "fresh_oos_stats": {
+                "n_kept": 0,
+                "n_target": 0,
+                "n_dropped_invalid": 0,
+                "n_dropped_dup": 0,
+                "n_dropped_forbidden": 0,
+                "attempts": 0,
+                "hit_attempt_cap": False,
+            },
+        }
+        rtmp = report_path.with_suffix(".tmp")
+        with rtmp.open("w", encoding="utf-8") as f:
+            json.dump(report, f, indent=2, ensure_ascii=False)
+        os.replace(rtmp, report_path)
+        print("[plan] target rows are zero; skipped generator setup")
+        return 0
+
+    api_key = os.environ.get("SEEKR_API_KEY")
+    if not api_key:
+        print("error: SEEKR_API_KEY not set", file=sys.stderr)
+        return 2
 
     client = AsyncSeekrFlow(api_key=api_key)
     sem = asyncio.Semaphore(args.concurrency)
 
     tasks = []
     for q in in_domain:
-        tasks.append(("in-domain", q, _generate_domain_paraphrases(
-            client, q, n_total=args.in_domain_density, batch_size=args.batch_size,
-            model=args.model, max_retries=args.max_retries, sem=sem,
-        )))
+        tasks.append(
+            (
+                "in-domain",
+                q,
+                _generate_domain_paraphrases(
+                    client,
+                    q,
+                    n_total=args.in_domain_density,
+                    batch_size=args.batch_size,
+                    model=args.model,
+                    max_retries=args.max_retries,
+                    sem=sem,
+                ),
+            )
+        )
     for q in adjacent:
-        tasks.append(("adjacent", q, _generate_domain_paraphrases(
-            client, q, n_total=args.adjacent_density, batch_size=args.batch_size,
-            model=args.model, max_retries=args.max_retries, sem=sem,
-        )))
+        tasks.append(
+            (
+                "adjacent",
+                q,
+                _generate_domain_paraphrases(
+                    client,
+                    q,
+                    n_total=args.adjacent_density,
+                    batch_size=args.batch_size,
+                    model=args.model,
+                    max_retries=args.max_retries,
+                    sem=sem,
+                ),
+            )
+        )
     for q in oos:
-        tasks.append(("oos", q, _generate_oos_paraphrases(
-            client, q, n_total=args.oos_density, batch_size=args.batch_size,
-            model=args.model, max_retries=args.max_retries, sem=sem,
-        )))
+        tasks.append(
+            (
+                "oos",
+                q,
+                _generate_oos_paraphrases(
+                    client,
+                    q,
+                    n_total=args.oos_density,
+                    batch_size=args.batch_size,
+                    model=args.model,
+                    max_retries=args.max_retries,
+                    sem=sem,
+                ),
+            )
+        )
     fresh_task = _generate_fresh_oos(
-        client, n_total=args.fresh_oos, batch_size=args.fresh_oos_batch,
-        model=args.model, max_retries=args.max_retries, sem=sem,
+        client,
+        n_total=args.fresh_oos,
+        batch_size=args.fresh_oos_batch,
+        model=args.model,
+        max_retries=args.max_retries,
+        sem=sem,
     )
 
     t0 = time.time()
@@ -510,21 +676,12 @@ async def _amain(args: argparse.Namespace) -> int:
 
     all_rows: list[dict] = []
     per_question_stats = []
-    for (kind, q, _), (rows, stats) in zip(tasks, per_question_rows):
+    for (kind, _q, _), (rows, stats) in zip(tasks, per_question_rows, strict=True):
         per_question_stats.append({"kind": kind, **stats})
         all_rows.extend(rows)
     all_rows.extend(fresh_rows)
 
-    # Add each GT (question, ground_truth) verbatim exactly once, so the model
-    # is guaranteed to see the canonical phrasing of every GT item alongside
-    # the paraphrased variants.
-    verbatim_rows: list[dict] = []
-    for q in questions:
-        gt = (q.get("ground_truth") or "").strip()
-        if gt:
-            verbatim_rows.append(_wrap_messages(q["question"].strip(), gt))
-    all_rows.extend(verbatim_rows)
-    print(f"[verbatim] added {len(verbatim_rows)} canonical GT rows (one per question)")
+    print("[holdout] canonical GT rows are not written to augmentation output")
 
     random.shuffle(all_rows)
 
@@ -542,28 +699,31 @@ async def _amain(args: argparse.Namespace) -> int:
     print("=" * 68)
     print("AUGMENTATION SUMMARY")
     print("=" * 68)
-    print(f"  in-domain paraphrases:  {n_in:>5}  (target {args.in_domain_density * len(in_domain)})")
+    print(
+        f"  in-domain paraphrases:  {n_in:>5}  (target {args.in_domain_density * len(in_domain)})"
+    )
     print(f"  adjacent paraphrases:   {n_adj:>5}  (target {args.adjacent_density * len(adjacent)})")
     print(f"  oos paraphrases:        {n_oos_para:>5}  (target {args.oos_density * len(oos)})")
     print(f"  fresh oos:              {n_fresh:>5}  (target {args.fresh_oos})")
-    print(f"  verbatim canonical GT:  {len(verbatim_rows):>5}  (one per GT question)")
     print(f"  total rows written:     {len(all_rows):>5}")
     print(f"  elapsed:                {elapsed:.1f}s")
     print()
     drop_in = sum(s.get("n_dropped_missing_facts", 0) for s in per_question_stats)
     drop_inv = sum(s.get("n_dropped_invalid", 0) for s in per_question_stats)
+    drop_seed_q = sum(s.get("n_dropped_seed_question", 0) for s in per_question_stats)
     print(f"  dropped (missing key_facts): {drop_in}")
     print(f"  dropped (invalid):           {drop_inv}")
+    print(f"  dropped (exact GT question): {drop_seed_q}")
 
-    short_questions = [
-        s for s in per_question_stats if s["n_kept"] < s["n_target"]
-    ]
+    short_questions = [s for s in per_question_stats if s["n_kept"] < s["n_target"]]
     if short_questions:
         print()
         print("Questions that came up short of target:")
         for s in short_questions:
-            print(f"  [{s['kind']:<10} {s['test_id']}] kept={s['n_kept']}/{s['n_target']}  "
-                  f"missing_facts={s.get('n_dropped_missing_facts', 0)}")
+            print(
+                f"  [{s['kind']:<10} {s['test_id']}] kept={s['n_kept']}/{s['n_target']}  "
+                f"missing_facts={s.get('n_dropped_missing_facts', 0)}"
+            )
 
     report = {
         "generated_at": tag,
@@ -585,10 +745,11 @@ async def _amain(args: argparse.Namespace) -> int:
             "adjacent_paraphrases": n_adj,
             "oos_paraphrases": n_oos_para,
             "fresh_oos": n_fresh,
-            "verbatim_canonical": len(verbatim_rows),
+            "verbatim_canonical": 0,
             "total_rows": len(all_rows),
             "dropped_missing_facts": drop_in,
             "dropped_invalid": drop_inv,
+            "dropped_seed_questions": drop_seed_q,
             "elapsed_sec": elapsed,
         },
         "per_question": per_question_stats,
@@ -599,9 +760,6 @@ async def _amain(args: argparse.Namespace) -> int:
         json.dump(report, f, indent=2, ensure_ascii=False)
     os.replace(rtmp, report_path)
 
-    print()
-    print(f"[done] wrote {len(all_rows):,} rows to {out_path}")
-    print(f"[done] report: {report_path}")
     return 0
 
 
@@ -618,8 +776,9 @@ def main() -> int:
     p.add_argument("--fresh-oos-batch", type=int, default=DEFAULT_FRESH_OOS_BATCH)
     p.add_argument("--concurrency", type=int, default=DEFAULT_CONCURRENCY)
     p.add_argument("--max-retries", type=int, default=DEFAULT_MAX_RETRIES)
-    p.add_argument("--seed", type=int, default=13,
-                   help="random seed for topic sampling and final shuffle")
+    p.add_argument(
+        "--seed", type=int, default=13, help="random seed for topic sampling and final shuffle"
+    )
     args = p.parse_args()
     return asyncio.run(_amain(args))
 

@@ -1,19 +1,17 @@
 import argparse
 import asyncio
+import json
 import os
+from collections.abc import AsyncIterator, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import AsyncIterator, Dict, Iterable, List, Sequence, Tuple
 
 import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.lines import Line2D
 from matplotlib.ticker import MaxNLocator
-
 from seekrai import SeekrFlow
-
-import json
 
 from sf_aug_harness.engine.runtime_paths import jobs_dir
 
@@ -33,9 +31,9 @@ class JobStatus:
 @dataclass
 class JobMetrics:
     job_status: JobStatus
-    loss_points: List[Tuple[float, float]]
-    validation_loss_points: List[Tuple[float, float]]
-    accuracy_points: List[Tuple[float, float]]
+    loss_points: list[tuple[float, float]]
+    validation_loss_points: list[tuple[float, float]]
+    accuracy_points: list[tuple[float, float]]
 
 
 def parse_args() -> argparse.Namespace:
@@ -64,7 +62,7 @@ def job_ids_path(sidecar_dir: Path | None = None) -> Path:
     return (sidecar_dir or jobs_dir()) / "ft_job_ids.json"
 
 
-def resolve_ft_ids(args: argparse.Namespace) -> List[str]:
+def resolve_ft_ids(args: argparse.Namespace) -> list[str]:
     """Resolve fine-tune IDs from args, ft_job_ids.json, or env var."""
     if args.ft_ids:
         return args.ft_ids
@@ -99,7 +97,7 @@ def _status_value(value) -> str:
     return getattr(value, "value", str(value))
 
 
-def _latest(points: List[Tuple[float, float]]) -> Tuple[float | None, float | None]:
+def _latest(points: list[tuple[float, float]]) -> tuple[float | None, float | None]:
     if not points:
         return None, None
     return points[-1]
@@ -173,12 +171,14 @@ def _as_float(value) -> float | None:
         return None
 
 
-def extract_metric_points(events: Sequence) -> Tuple[List[Tuple[float, float]], List[Tuple[float, float]], List[Tuple[float, float]]]:
+def extract_metric_points(
+    events: Sequence,
+) -> tuple[list[tuple[float, float]], list[tuple[float, float]], list[tuple[float, float]]]:
     """Return (loss_points, validation_loss_points, accuracy_points) sorted by step."""
-    loss_points: List[Tuple[float, float]] = []
-    val_loss_points: List[Tuple[float, float]] = []
-    accuracy_points: List[Tuple[float, float]] = []
-    epoch_last_step: Dict[float, float] = {}
+    loss_points: list[tuple[float, float]] = []
+    val_loss_points: list[tuple[float, float]] = []
+    accuracy_points: list[tuple[float, float]] = []
+    epoch_last_step: dict[float, float] = {}
     step_counter = 0.0
 
     def epoch_key(value: float | None) -> float | None:
@@ -205,7 +205,9 @@ def extract_metric_points(events: Sequence) -> Tuple[List[Tuple[float, float]], 
                 epoch_last_step[epoch_idx] = max(prev, x_value)
 
         val_loss_value = _as_float(
-            getattr(event, "validation_loss", None) or getattr(event, "val_loss", None) or getattr(event, "eval_loss", None)
+            getattr(event, "validation_loss", None)
+            or getattr(event, "val_loss", None)
+            or getattr(event, "eval_loss", None)
         )
         if val_loss_value is not None:
             if step_value is not None:
@@ -247,18 +249,20 @@ def extract_metric_points(events: Sequence) -> Tuple[List[Tuple[float, float]], 
 
 
 def smooth_series(
-    data: Sequence[Tuple[float, float]],
+    data: Sequence[tuple[float, float]],
     kernel_size: int = 13,
     sigma: float = 3.5,
-) -> List[Tuple[float, float]]:
+) -> list[tuple[float, float]]:
     """Apply a Gaussian-weighted moving average for smooth curves."""
     if len(data) < 3 or kernel_size <= 1:
         return list(data)
 
-    steps, values = zip(*data)
+    steps, values = zip(*data, strict=True)
     values_array = np.asarray(values, dtype=float)
 
-    kernel_size = min(kernel_size, len(values_array) if len(values_array) % 2 else len(values_array) - 1)
+    kernel_size = min(
+        kernel_size, len(values_array) if len(values_array) % 2 else len(values_array) - 1
+    )
     if kernel_size < 3:
         return list(data)
 
@@ -273,7 +277,7 @@ def smooth_series(
     padded = np.pad(values_array, pad_width, mode="edge")
     smoothed_values = np.convolve(padded, kernel, mode="valid")
 
-    smoothed_list = list(zip(steps, smoothed_values.tolist()))
+    smoothed_list = list(zip(steps, smoothed_values.tolist(), strict=True))
     if smoothed_list:
         smoothed_list[0] = (steps[0], values[0])
         if len(smoothed_list) > 1:
@@ -290,7 +294,7 @@ def _setup_axis(ax, title: str) -> None:
 
 def _plot_series(
     ax,
-    data: List[Tuple[float, float]],
+    data: list[tuple[float, float]],
     color: str,
     series_name: str,
     annotate: str,
@@ -314,10 +318,10 @@ def _plot_series(
 
     # Smooth the progression for a polished curve.
     smoothed = smooth_series(data, kernel_size=13, sigma=3.5)
-    smoothed_steps, smoothed_values = zip(*smoothed)
-    raw_steps, raw_values = zip(*data)
+    smoothed_steps, smoothed_values = zip(*smoothed, strict=True)
+    raw_steps, raw_values = zip(*data, strict=True)
 
-    line, = ax.plot(
+    (line,) = ax.plot(
         smoothed_steps,
         smoothed_values,
         color=color,
@@ -333,7 +337,15 @@ def _plot_series(
     highlight_step = raw_steps[highlight_idx]
     highlight_value = raw_values[highlight_idx]
 
-    ax.scatter([highlight_step], [highlight_value], s=120, color="#ff9f1c", zorder=5, edgecolor="white", linewidth=1.5)
+    ax.scatter(
+        [highlight_step],
+        [highlight_value],
+        s=120,
+        color="#ff9f1c",
+        zorder=5,
+        edgecolor="white",
+        linewidth=1.5,
+    )
     value_range = max(raw_values) - min(raw_values)
     if value_range == 0:
         value_range = max(abs(highlight_value), 1.0)
@@ -356,29 +368,47 @@ def _plot_series(
 
 
 def plot_metrics(
-    loss_points: Iterable[Tuple[float, float]],
-    val_loss_points: Iterable[Tuple[float, float]],
-    accuracy_points: Iterable[Tuple[float, float]],
+    loss_points: Iterable[tuple[float, float]],
+    val_loss_points: Iterable[tuple[float, float]],
+    accuracy_points: Iterable[tuple[float, float]],
     output_path: Path,
 ) -> Path:
     plt.style.use("seaborn-v0_8-darkgrid")
 
     fig, axes = plt.subplots(2, 1, figsize=(12, 8), sharex=True, constrained_layout=True)
     fig.patch.set_facecolor("#fbfbfb")
-    fig.suptitle("Fine-tuning Loss & Accuracy Over Training", fontsize=18, fontweight="bold", y=0.98)
+    fig.suptitle(
+        "Fine-tuning Loss & Accuracy Over Training", fontsize=18, fontweight="bold", y=0.98
+    )
 
     loss_points = list(loss_points)
     val_loss_points = list(val_loss_points)
     accuracy_points = list(accuracy_points)
 
     _setup_axis(axes[0], "Loss")
-    legend_handles: List[Line2D] = []
-    train_line = _plot_series(axes[0], loss_points, "#4c72b0", "Training Loss", annotate="min", axis_label="Loss", fill=True)
+    legend_handles: list[Line2D] = []
+    train_line = _plot_series(
+        axes[0],
+        loss_points,
+        "#4c72b0",
+        "Training Loss",
+        annotate="min",
+        axis_label="Loss",
+        fill=True,
+    )
     if train_line:
         legend_handles.append(train_line)
 
     val_axis_label = None if legend_handles else "Loss"
-    val_line = _plot_series(axes[0], val_loss_points, "#c44e52", "Validation Loss", annotate="min", axis_label=val_axis_label, fill=False)
+    val_line = _plot_series(
+        axes[0],
+        val_loss_points,
+        "#c44e52",
+        "Validation Loss",
+        annotate="min",
+        axis_label=val_axis_label,
+        fill=False,
+    )
     if val_line:
         legend_handles.append(val_line)
 
@@ -391,7 +421,15 @@ def plot_metrics(
         max_acc = max(value for _, value in accuracy_points)
         if 0.0 <= min_acc <= 1.0 and 0.0 <= max_acc <= 1.05:
             axes[1].set_ylim(0, 1)
-    _plot_series(axes[1], accuracy_points, "#55a868", "Accuracy", annotate="max", axis_label="Accuracy", fill=True)
+    _plot_series(
+        axes[1],
+        accuracy_points,
+        "#55a868",
+        "Accuracy",
+        annotate="max",
+        axis_label="Accuracy",
+        fill=True,
+    )
     axes[1].set_xlabel("Training Steps", fontsize=14)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -404,7 +442,9 @@ def main() -> None:
     args = parse_args()
     api_key = os.getenv("SEEKR_API_KEY")
     if not api_key:
-        raise RuntimeError("SEEKR_API_KEY environment variable is required to fetch fine-tuning events.")
+        raise RuntimeError(
+            "SEEKR_API_KEY environment variable is required to fetch fine-tuning events."
+        )
 
     ft_ids = resolve_ft_ids(args)
     client = SeekrFlow(api_key=api_key)

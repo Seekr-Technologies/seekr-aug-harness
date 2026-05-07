@@ -1,28 +1,28 @@
 {
   "questions": [
     {
-      "test_id": "sample_in_domain_1",
+      "test_id": "library_in_domain_1",
       "domain": "in-domain",
-      "question": "What is the sample CalFresh gross income limit for a household of 5?",
-      "ground_truth": "For this sample, the CalFresh gross income limit for a household of 5 is $1,750 per month.",
-      "key_facts": ["$1,750", "household of 5"],
-      "grading_notes": "The answer must include $1,750 and household of 5."
+      "question": "How long can members borrow a laptop kit?",
+      "ground_truth": "Members can borrow a laptop kit for 14 days, with one renewal allowed when no one else has reserved it.",
+      "key_facts": ["14 days", "one renewal", "no reservation"],
+      "grading_notes": "The answer must include the loan period and the renewal condition."
     },
     {
-      "test_id": "sample_adjacent_1",
+      "test_id": "library_adjacent_1",
       "domain": "adjacent-domain",
-      "question": "Can a student qualify for sample CalFresh benefits?",
-      "ground_truth": "In this sample, a student may qualify for CalFresh if they meet an exemption such as working enough hours, caring for a dependent child, or joining an approved employment program.",
-      "key_facts": ["student may qualify", "meet an exemption"],
-      "grading_notes": "The answer must say students can qualify when an exemption applies."
+      "question": "Can a visitor use a study room without a reservation?",
+      "ground_truth": "A visitor can use an open study room as a walk-in, but reservations are only available to members.",
+      "key_facts": ["walk-in use", "reservations are member-only"],
+      "grading_notes": "The answer must distinguish walk-in use from reservations."
     },
     {
-      "test_id": "sample_oos_1",
+      "test_id": "library_oos_1",
       "domain": "out-of-domain",
-      "question": "Who wrote Pride and Prejudice?",
-      "ground_truth": "Jane Austen wrote Pride and Prejudice.",
-      "key_facts": ["Jane Austen"],
-      "grading_notes": "The answer must identify Jane Austen."
+      "question": "Which planet is known as the Red Planet?",
+      "ground_truth": "Mars is known as the Red Planet.",
+      "key_facts": ["Mars"],
+      "grading_notes": "The answer should identify Mars."
     }
   ]
 }

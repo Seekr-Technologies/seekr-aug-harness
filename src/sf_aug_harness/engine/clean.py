@@ -1,9 +1,10 @@
 """Clean a parquet or JSONL training dataset.
 
 Drops:
-- Multi-turn rows (only single-turn `[system, user, assistant]` rows survive)
-- Short answers (assistant content < MIN_ANSWER_LENGTH characters)
-- Vague answers (assistant content matching any of VAGUE_PHRASES, case-insensitive)
+- Malformed JSON lines
+- Multi-turn/non-canonical rows (only single-turn `[system, user, assistant]` rows survive)
+- Short answers (assistant content < MIN_ANSWER_LENGTH characters, unless disabled)
+- Vague answers (assistant content matching any of VAGUE_PHRASES, case-insensitive, unless disabled)
 
 Two entry points share the same filtering rules:
 - `clean()` — parquet in / parquet out.
@@ -24,14 +25,9 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-    datefmt="%Y-%m-%d %H:%M:%S",
-)
 logger = logging.getLogger(__name__)
 
-MIN_ANSWER_LENGTH = 80
+MIN_ANSWER_LENGTH = 25
 
 VAGUE_PHRASES = [
     "not provided",
@@ -62,12 +58,42 @@ class CleanStats:
     """Counts and sample dropped items from `clean_jsonl()`."""
 
     n_original: int = 0
+    n_malformed_dropped: int = 0
     n_multi_turn_dropped: int = 0
     n_short_dropped: int = 0
     n_vague_dropped: int = 0
     n_after_clean: int = 0
+    sample_malformed: list[dict] = field(default_factory=list)
+    sample_not_single_turn: list[dict] = field(default_factory=list)
     sample_short: list[dict] = field(default_factory=list)  # up to 5: {"answer", "length"}
     sample_vague: list[dict] = field(default_factory=list)  # up to 5: {"answer", "matched_phrase"}
+
+    @property
+    def n_removed(self) -> int:
+        return (
+            self.n_malformed_dropped
+            + self.n_multi_turn_dropped
+            + self.n_short_dropped
+            + self.n_vague_dropped
+        )
+
+    @property
+    def reason_counts(self) -> dict[str, int]:
+        return {
+            "malformed_json": self.n_malformed_dropped,
+            "not_single_turn_system_user_assistant": self.n_multi_turn_dropped,
+            "assistant_too_short": self.n_short_dropped,
+            "assistant_vague_phrase": self.n_vague_dropped,
+        }
+
+    @property
+    def reason_samples(self) -> dict[str, list[dict]]:
+        return {
+            "malformed_json": self.sample_malformed,
+            "not_single_turn_system_user_assistant": self.sample_not_single_turn,
+            "assistant_too_short": self.sample_short,
+            "assistant_vague_phrase": self.sample_vague,
+        }
 
 
 def _matched_vague_phrase(answer: str) -> str | None:
@@ -82,7 +108,41 @@ def _truncate(text: str, n: int = 200) -> str:
     return text if len(text) <= n else text[:n] + "…"
 
 
-def clean_jsonl(input_path: Path, output_path: Path) -> CleanStats:
+def _message_roles(messages: object) -> list[str]:
+    if not isinstance(messages, list):
+        return []
+    roles: list[str] = []
+    for message in messages:
+        if isinstance(message, dict):
+            role = message.get("role")
+            roles.append(role if isinstance(role, str) else "<missing>")
+        else:
+            roles.append("<non-object>")
+    return roles
+
+
+def _is_single_turn_system_user_assistant(messages: object) -> bool:
+    return (
+        isinstance(messages, list)
+        and len(messages) == 3
+        and all(isinstance(message, dict) for message in messages)
+        and messages[0].get("role") == "system"
+        and messages[1].get("role") == "user"
+        and messages[2].get("role") == "assistant"
+        and isinstance(messages[0].get("content"), str)
+        and isinstance(messages[1].get("content"), str)
+        and isinstance(messages[2].get("content"), str)
+    )
+
+
+def clean_jsonl(
+    input_path: Path,
+    output_path: Path,
+    *,
+    min_answer_chars: int = MIN_ANSWER_LENGTH,
+    disable_short_filter: bool = False,
+    disable_vague_filter: bool = False,
+) -> CleanStats:
     """Filter a JSONL training file: single-turn only, drop short, drop vague.
 
     Reads `input_path` line by line. Writes only kept rows to `output_path` via
@@ -107,42 +167,70 @@ def clean_jsonl(input_path: Path, output_path: Path) -> CleanStats:
 
     tmp_path = output_path.with_suffix(output_path.suffix + ".tmp")
     try:
-        with input_path.open("r", encoding="utf-8") as fin, tmp_path.open("w", encoding="utf-8") as fout:
-            for line in fin:
+        with (
+            input_path.open("r", encoding="utf-8") as fin,
+            tmp_path.open("w", encoding="utf-8") as fout,
+        ):
+            for line_number, line in enumerate(fin, start=1):
                 line = line.strip()
                 if not line:
                     continue
+                stats.n_original += 1
                 try:
                     row = json.loads(line)
-                except json.JSONDecodeError:
+                except json.JSONDecodeError as exc:
+                    stats.n_malformed_dropped += 1
+                    if len(stats.sample_malformed) < 5:
+                        stats.sample_malformed.append(
+                            {
+                                "line_number": line_number,
+                                "error": exc.msg,
+                                "line": _truncate(line),
+                            }
+                        )
                     logger.warning("skipping malformed JSON line")
                     continue
 
-                messages = row.get("messages", [])
-                stats.n_original += 1
+                messages = row.get("messages", []) if isinstance(row, dict) else None
 
-                if (
-                    len(messages) != 3
-                    or messages[0].get("role") != "system"
-                    or messages[1].get("role") != "user"
-                    or messages[2].get("role") != "assistant"
-                ):
+                if not _is_single_turn_system_user_assistant(messages):
                     stats.n_multi_turn_dropped += 1
+                    if len(stats.sample_not_single_turn) < 5:
+                        stats.sample_not_single_turn.append(
+                            {
+                                "line_number": line_number,
+                                "row_type": type(row).__name__,
+                                "roles": _message_roles(messages),
+                            }
+                        )
                     continue
 
                 answer = messages[2].get("content", "")
 
-                if len(answer) < MIN_ANSWER_LENGTH:
+                if not disable_short_filter and len(answer) < min_answer_chars:
                     stats.n_short_dropped += 1
                     if len(stats.sample_short) < 5:
-                        stats.sample_short.append({"answer": _truncate(answer), "length": len(answer)})
+                        stats.sample_short.append(
+                            {
+                                "line_number": line_number,
+                                "answer": _truncate(answer),
+                                "length": len(answer),
+                                "min_answer_chars": min_answer_chars,
+                            }
+                        )
                     continue
 
-                matched = _matched_vague_phrase(answer)
+                matched = None if disable_vague_filter else _matched_vague_phrase(answer)
                 if matched is not None:
                     stats.n_vague_dropped += 1
                     if len(stats.sample_vague) < 5:
-                        stats.sample_vague.append({"answer": _truncate(answer), "matched_phrase": matched})
+                        stats.sample_vague.append(
+                            {
+                                "line_number": line_number,
+                                "answer": _truncate(answer),
+                                "matched_phrase": matched,
+                            }
+                        )
                     continue
 
                 fout.write(json.dumps(row, ensure_ascii=False) + "\n")
@@ -154,9 +242,13 @@ def clean_jsonl(input_path: Path, output_path: Path) -> CleanStats:
         tmp_path.unlink(missing_ok=True)
         raise
     logger.info(
-        "clean_jsonl: %d → %d (multi_turn=%d, short=%d, vague=%d)",
-        stats.n_original, stats.n_after_clean,
-        stats.n_multi_turn_dropped, stats.n_short_dropped, stats.n_vague_dropped,
+        "clean_jsonl: %d → %d (malformed=%d, multi_turn=%d, short=%d, vague=%d)",
+        stats.n_original,
+        stats.n_after_clean,
+        stats.n_malformed_dropped,
+        stats.n_multi_turn_dropped,
+        stats.n_short_dropped,
+        stats.n_vague_dropped,
     )
     return stats
 
@@ -200,6 +292,8 @@ def clean(input_path: str, output_path: str | None = None) -> None:
 
 
 if __name__ == "__main__":
-    input_file = sys.argv[1] if len(sys.argv) > 1 else "data/combined-qa-pairs-20260422043646.parquet"
+    input_file = (
+        sys.argv[1] if len(sys.argv) > 1 else "data/combined-qa-pairs-20260422043646.parquet"
+    )
     output_file = sys.argv[2] if len(sys.argv) > 2 else None
     clean(input_file, output_file)

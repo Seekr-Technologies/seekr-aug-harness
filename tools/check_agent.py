@@ -102,7 +102,9 @@ def _list_agents(client: SeekrFlow) -> None:
     ]
     print()
     if fs_active:
-        print(f"Found {len(fs_active)} ACTIVE agent(s) with FileSearch — usable for --contestations:")
+        print(
+            f"Found {len(fs_active)} ACTIVE agent(s) with FileSearch — usable for --contestations:"
+        )
         for a in fs_active:
             print(f"  export SFAUG_LIVE_AGENT_ID={a.id}    # {a.name}")
     else:

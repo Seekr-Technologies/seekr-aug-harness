@@ -1,8 +1,7 @@
 """Stage 1 of contestations augmentation.
 
 Takes {question, ft_output, contestation, domain} contestation rows and produces a
-GT-schema corrected_seed.jsonl for the Stage 2 clean, dedup, paraphrase, and
-merge pipeline.
+GT-schema corrected_seed.jsonl for the Stage 2 paraphrase and merge pipeline.
 
 Per contestation row:
   1. Open N=draft_candidates separate drafter threads with varied temps.
@@ -17,15 +16,20 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
+import os
 import time
 import uuid
+import warnings
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 from seekrai.types import ModelSettings
+
+logger = logging.getLogger(__name__)
 
 # ── Prompt templates ──────────────────────────────────────────────────────────
 
@@ -170,9 +174,7 @@ JUDGE_RESPONSE_FORMAT: dict[str, Any] = {
 }
 
 
-VALID_DOMAINS: frozenset[str] = frozenset(
-    ("in-domain", "adjacent-domain", "out-of-domain")
-)
+VALID_DOMAINS: frozenset[str] = frozenset(("in-domain", "adjacent-domain", "out-of-domain"))
 
 
 # ── Dataclasses ───────────────────────────────────────────────────────────────
@@ -215,7 +217,7 @@ class JudgeVerdict:
 
 @dataclass
 class ContestationRowResult:
-    """One row's worth of Stage-1 output, ready to write to corrected_seed.jsonl."""
+    """One row's Stage-1 output; only status="ok" rows feed corrected_seed.jsonl."""
 
     test_id: str
     domain: str
@@ -226,16 +228,22 @@ class ContestationRowResult:
     n_revisions: int
     judge_verdicts: list[str]
     status: str  # "ok" | "degraded" | "judge_unavailable" | "skipped"
-    skip_reason: Optional[str] = None
+    skip_reason: str | None = None
 
 
 @dataclass
 class ContestationsConfig:
     drafter_agent_id: str
+    # Optional existing judge agent to reuse. When unset, the harness creates a
+    # temporary judge agent and deletes it after the run.
+    judge_agent_id: str | None = None
+    # Keep a judge created by this run instead of deleting it. No effect when
+    # judge_agent_id is provided, because reused judges are never deleted.
+    keep_judge: bool = False
     # The judge must be agent-deployable on the target SeekrFlow cluster. This
     # default is a broadly useful deployable model; override it when needed.
     judge_model: str = "Qwen/Qwen2.5-72B-Instruct"
-    judge_top_k: Optional[int] = None
+    judge_top_k: int | None = None
     draft_candidates: int = 3
     max_revisions: int = 5
     judge_retries: int = 5
@@ -246,10 +254,10 @@ class ContestationsConfig:
     judge_reasoning_effort: str = "performance_optimized"
     judge_top_k_multiplier: int = 3
     judge_top_k_cap: int = 30
-    draft_temperatures: list[float] = field(
-        default_factory=lambda: [0.2, 0.5, 0.8]
-    )
-    concurrency: int = 5
+    draft_temperatures: list[float] = field(default_factory=lambda: [0.2, 0.5, 0.8])
+    # Each concurrent row opens ~(draft_candidates + judge_retries) sockets.
+    # macOS default fd limit is 256; keep this low or run `ulimit -n 1024` first.
+    concurrency: int = 2
     async_mode: bool = False
     # Max wall-clock seconds to wait for the judge agent to reach ACTIVE
     # status. 600s (10 min) is enough for a warm model; cold-loading a
@@ -257,6 +265,15 @@ class ContestationsConfig:
     # operators can bump this. Pre-warming via chat.completions before
     # the harness run is the recommended workaround when this trips.
     judge_deploy_timeout_sec: int = 600
+
+
+def _draft_candidate_temperatures(config: ContestationsConfig) -> list[float]:
+    if config.draft_candidates < 1:
+        raise ValueError("draft_candidates must be >= 1")
+    configured = list(config.draft_temperatures) or [0.2]
+    if config.draft_candidates <= len(configured):
+        return configured[: config.draft_candidates]
+    return configured + [configured[-1]] * (config.draft_candidates - len(configured))
 
 
 @dataclass
@@ -288,15 +305,12 @@ def _validate_contestation_row(row: dict[str, Any], idx: int) -> ContestationRow
     for field_name in required:
         value = row.get(field_name)
         if not isinstance(value, str) or not value.strip():
-            raise ValueError(
-                f"row {idx}: missing or empty required field '{field_name}'"
-            )
+            raise ValueError(f"row {idx}: missing or empty required field '{field_name}'")
 
     domain = row["domain"]
     if domain not in VALID_DOMAINS:
         raise ValueError(
-            f"row {idx}: invalid domain '{domain}'. Must be one of "
-            f"{sorted(VALID_DOMAINS)}."
+            f"row {idx}: invalid domain '{domain}'. Must be one of {sorted(VALID_DOMAINS)}."
         )
 
     test_id = row.get("test_id")
@@ -354,21 +368,22 @@ _PUNCT_STRIP = ",.;:!?()[]{}\"'"
 
 
 def _tokenize_for_match(text: str) -> list[str]:
-    """Lowercase, split on whitespace, strip edge punctuation, drop tokens < 2 chars.
+    """Lowercase, normalize internal `/` and `-` to spaces, split on whitespace,
+    strip edge punctuation, drop tokens < 2 chars.
 
-    Mirrors build_gt_augmentation.py:_tokenize_for_match exactly.
+    Mirrors build_gt_augmentation.py:_tokenize_for_match exactly. See that
+    function's docstring for why internal `/` and `-` are normalized.
     """
     out: list[str] = []
-    for raw in text.lower().split():
+    normalized = text.lower().replace("/", " ").replace("-", " ")
+    for raw in normalized.split():
         t = raw.strip(_PUNCT_STRIP)
         if len(t) >= 2:
             out.append(t)
     return out
 
 
-def _mechanical_key_facts_check(
-    answer: str, key_facts: list[str]
-) -> tuple[bool, list[str]]:
+def _mechanical_key_facts_check(answer: str, key_facts: list[str]) -> tuple[bool, list[str]]:
     """Check whether every key_fact is covered by the answer.
 
     MUST match build_gt_augmentation.py:117 _key_facts_covered's behavior so
@@ -380,8 +395,8 @@ def _mechanical_key_facts_check(
           tokenization edge cases like "$1,750" ⊂ "$1,750/month" where
           whitespace-tokenization makes them different tokens.
       (b) Token-coverage:
-          - Both fact and answer tokenized via _tokenize_for_match (lowercase,
-            split on whitespace, strip edge punctuation, drop <2 chars).
+          - Both fact and answer tokenized via _tokenize_for_match (which
+            normalizes internal `/` and `-` to spaces — see its docstring).
           - Short facts (≤3 tokens): ALL tokens must appear in answer token set.
           - Longer facts (>3 tokens): ≥70% of tokens must appear.
       A fact is covered if EITHER (a) or (b) passes. Blank / all-short-token
@@ -417,18 +432,14 @@ def _mechanical_key_facts_check(
     return (len(missing) == 0), missing
 
 
-def _pick_best_passing(candidates: list[DraftAttempt]) -> Optional[DraftAttempt]:
+def _pick_best_passing(candidates: list[DraftAttempt]) -> DraftAttempt | None:
     """Return the best candidate that passes the mechanical gate, else None.
 
     "Best" = longest ground_truth (proxy for completeness). Ties broken by
     lowest temperature (more deterministic / faithful to the source).
     Returns None if no candidate passes.
     """
-    passing = [
-        c
-        for c in candidates
-        if _mechanical_key_facts_check(c.ground_truth, c.key_facts)[0]
-    ]
+    passing = [c for c in candidates if _mechanical_key_facts_check(c.ground_truth, c.key_facts)[0]]
     if not passing:
         return None
     return max(passing, key=lambda c: (len(c.ground_truth), -c.temperature))
@@ -449,7 +460,7 @@ class InheritedToolConfig:
     drafter_top_k: int
     score_threshold: float
     has_web_search: bool
-    web_search_description: Optional[str]
+    web_search_description: str | None
 
 
 def _introspect_drafter_tools(client: Any, drafter_agent_id: str) -> InheritedToolConfig:
@@ -468,11 +479,11 @@ def _introspect_drafter_tools(client: Any, drafter_agent_id: str) -> InheritedTo
     """
     agent = client.agents.retrieve(drafter_agent_id)
 
-    fs_index: Optional[str] = None
+    fs_index: str | None = None
     fs_top_k: int = 5
     fs_threshold: float = 0.0
     has_ws: bool = False
-    ws_desc: Optional[str] = None
+    ws_desc: str | None = None
 
     for tool in agent.tools or []:
         if getattr(tool, "name", None) == "file_search":
@@ -507,9 +518,8 @@ def _introspect_drafter_tools(client: Any, drafter_agent_id: str) -> InheritedTo
 def validate_drafter_agent(client: Any, drafter_agent_id: str) -> InheritedToolConfig:
     """Validate that a drafter agent can support contestations augmentation.
 
-    The TUI can call this after the user enters an agent id. It returns the
-    inherited FileSearch/WebSearch config or raises RuntimeError with a
-    user-actionable message.
+    Returns the inherited FileSearch/WebSearch config or raises RuntimeError
+    with a user-actionable message.
     """
     return _introspect_drafter_tools(client, drafter_agent_id)
 
@@ -572,9 +582,7 @@ def _create_judge_agent(
         FileSearch(
             tool_env=FileSearchEnv(
                 file_search_index=inherited.file_search_index,
-                document_tool_desc=(
-                    "Verify the drafted answer is supported by source documents."
-                ),
+                document_tool_desc=("Verify the drafted answer is supported by source documents."),
                 top_k=judge_top_k,
                 score_threshold=inherited.score_threshold,
             )
@@ -585,25 +593,30 @@ def _create_judge_agent(
             WebSearch(
                 tool_env=WebSearchEnv(
                     web_search_tool_description=(
-                        inherited.web_search_description
-                        or "Search the web to verify claims."
+                        inherited.web_search_description or "Search the web to verify claims."
                     )
                 )
             )
         )
 
     judge_name = _judge_agent_name()
-    request = CreateAgentRequest(
-        name=judge_name,
-        instructions=(
-            "You are an independent fact-checker. Verify drafted answers "
-            "against source documents and judge whether they address the "
-            "user's contestation."
-        ),
-        tools=tools,
-        model_id=judge_model,
-        reasoning_effort=ReasoningEffort(reasoning_effort),
-    )
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message="This field is deprecated. Use tool_ids instead.",
+            category=DeprecationWarning,
+        )
+        request = CreateAgentRequest(
+            name=judge_name,
+            instructions=(
+                "You are an independent fact-checker. Verify drafted answers "
+                "against source documents and judge whether they address the "
+                "user's contestation."
+            ),
+            tools=tools,
+            model_id=judge_model,
+            reasoning_effort=ReasoningEffort(reasoning_effort),
+        )
     try:
         return client.agents.create(request)
     except Exception as exc:
@@ -639,7 +652,7 @@ def _wait_for_active(
     Logs each new status as it changes so operators see progress.
     """
     deadline = time.monotonic() + max_wait
-    last_logged: Optional[str] = None
+    last_logged: str | None = None
     while time.monotonic() < deadline:
         agent = client.agents.retrieve(agent_id)
         status = _agent_status_name(agent)
@@ -654,8 +667,7 @@ def _wait_for_active(
             )
         time.sleep(poll_interval)
     raise RuntimeError(
-        f"Judge agent {agent_id!r} timed out waiting for ACTIVE status "
-        f"(after {max_wait}s)."
+        f"Judge agent {agent_id!r} timed out waiting for ACTIVE status (after {max_wait}s)."
     )
 
 
@@ -706,8 +718,10 @@ async def _await_run_completion(
         if status == "COMPLETED":
             return
         if status in ("FAILED", "CANCELED", "CANCELLED"):
+            error_detail = getattr(run, "last_error", None) or getattr(run, "error", None)
             raise RuntimeError(
                 f"Run {run_id!r} ended with status {status!r}, expected 'COMPLETED'."
+                + (f" error={error_detail!r}" if error_detail else "")
             )
         await asyncio.sleep(poll_interval)
 
@@ -727,7 +741,7 @@ async def _run_drafter_turn(
 
     Retries up to max_retries times if the assistant returns malformed JSON.
     """
-    last_err: Optional[Exception] = None
+    last_err: Exception | None = None
     for _attempt in range(max_retries):
         await client.agents.threads.create_message(
             thread_id=thread_id, role="user", content=user_message
@@ -806,21 +820,56 @@ async def _draft_candidates(
     )
 
     async def _one_candidate(temperature: float) -> DraftAttempt:
-        thread = await client.agents.threads.create()
-        return await _run_drafter_turn(
-            client,
-            drafter_agent_id=drafter_agent_id,
-            thread_id=thread.id,
-            user_message=prompt,
-            temperature=temperature,
-            response_format=DRAFTER_RESPONSE_FORMAT,
-            max_retries=max_retries,
-        )
+        last_err: BaseException | None = None
+        for attempt in range(max_retries):
+            try:
+                thread = await client.agents.threads.create()
+                return await _run_drafter_turn(
+                    client,
+                    drafter_agent_id=drafter_agent_id,
+                    thread_id=thread.id,
+                    user_message=prompt,
+                    temperature=temperature,
+                    response_format=DRAFTER_RESPONSE_FORMAT,
+                    max_retries=1,
+                )
+            except Exception as exc:
+                last_err = exc
+                if attempt < max_retries - 1:
+                    logger.warning(
+                        "drafter candidate retry %d/%d for test_id=%r after %s: %s",
+                        attempt + 1,
+                        max_retries,
+                        row.test_id,
+                        type(exc).__name__,
+                        exc,
+                    )
+        assert last_err is not None
+        raise last_err
 
     results = await asyncio.gather(
         *(_one_candidate(t) for t in temperatures), return_exceptions=True
     )
-    candidates: list[DraftAttempt] = [r for r in results if isinstance(r, DraftAttempt)]
+    candidates: list[DraftAttempt] = []
+    for i, r in enumerate(results):
+        if isinstance(r, DraftAttempt):
+            candidates.append(r)
+        else:
+            logger.warning(
+                "drafter candidate %d/%d failed for test_id=%r: %s: %s",
+                i + 1,
+                len(temperatures),
+                row.test_id,
+                type(r).__name__,
+                r,
+            )
+    if not candidates:
+        errors = [r for r in results if isinstance(r, BaseException)]
+        if errors:
+            samples = "; ".join(f"{type(exc).__name__}: {exc}" for exc in errors[:3])
+            if len(errors) > 3:
+                samples += f"; ... {len(errors) - 3} more"
+            raise RuntimeError(f"all {len(errors)} candidate(s) raised: {samples}")
     return candidates
 
 
@@ -908,7 +957,7 @@ async def _judge_draft(
         key_facts=", ".join(draft.key_facts),
     )
 
-    last_err: Optional[Exception] = None
+    last_err: Exception | None = None
     for _attempt in range(max_retries):
         try:
             thread = await client.agents.threads.create()
@@ -930,9 +979,7 @@ async def _judge_draft(
             messages = await client.agents.threads.list_messages(
                 thread_id=thread.id, limit=20, order="desc"
             )
-            assistant = next(
-                (m for m in messages if getattr(m, "role", None) == "assistant"), None
-            )
+            assistant = next((m for m in messages if getattr(m, "role", None) == "assistant"), None)
             if assistant is None:
                 last_err = ValueError("judge returned no assistant message")
                 continue
@@ -950,9 +997,24 @@ async def _judge_draft(
             )
         except (json.JSONDecodeError, KeyError, ValueError, TypeError) as exc:
             last_err = ValueError(f"judge returned malformed verdict: {exc}")
+            logger.warning(
+                "judge parse error on attempt %d/%d for test_id=%r: %s",
+                _attempt + 1,
+                max_retries,
+                row.test_id,
+                last_err,
+            )
             continue
         except Exception as exc:
             last_err = exc
+            logger.warning(
+                "judge transport error on attempt %d/%d for test_id=%r: %s: %s",
+                _attempt + 1,
+                max_retries,
+                row.test_id,
+                type(exc).__name__,
+                exc,
+            )
             continue
 
     assert last_err is not None
@@ -983,7 +1045,7 @@ async def _run_contestation_row(
             async_client,
             drafter_agent_id=config.drafter_agent_id,
             row=row,
-            temperatures=config.draft_temperatures,
+            temperatures=_draft_candidate_temperatures(config),
         )
     except Exception as exc:
         return ContestationRowResult(
@@ -1039,7 +1101,7 @@ async def _run_contestation_row(
 
     # Step 4: judge
     judge_verdicts: list[str] = []
-    last_verdict: Optional[JudgeVerdict] = None
+    last_verdict: JudgeVerdict | None = None
     judge_failed = False
     try:
         last_verdict = await _judge_draft(
@@ -1055,9 +1117,7 @@ async def _run_contestation_row(
 
     if judge_failed:
         # Mechanical-gated draft is still better than the original ft_output
-        passed_gate, _ = _mechanical_key_facts_check(
-            selected.ground_truth, selected.key_facts
-        )
+        passed_gate, _ = _mechanical_key_facts_check(selected.ground_truth, selected.key_facts)
         return ContestationRowResult(
             test_id=row.test_id,
             domain=row.domain,
@@ -1108,7 +1168,7 @@ async def _run_contestation_row(
     final_gate_passed, final_missing = _mechanical_key_facts_check(
         selected.ground_truth, selected.key_facts
     )
-    skip_reason: Optional[str] = None
+    skip_reason: str | None = None
     if not final_gate_passed:
         # Final selected draft has key_facts not present (token-coverage)
         # in its ground_truth — Stage 2 would drop it. Flag as degraded
@@ -1140,6 +1200,15 @@ async def _run_contestation_row(
 # ── Result serialization ──────────────────────────────────────────────────────
 
 
+def _atomic_write_text(path: Path, text: str, *, encoding: str = "utf-8") -> None:
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        tmp.write_text(text, encoding=encoding)
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def _serialize_result_to_seed_row(result: ContestationRowResult) -> str:
     """Render a ContestationRowResult (one contestation row's output) as the JSONL line that will feed Stage 2.
 
@@ -1161,6 +1230,13 @@ def _serialize_result_to_seed_row(result: ContestationRowResult) -> str:
     )
 
 
+def _serialize_results_to_seed_text(results: list[ContestationRowResult]) -> str:
+    accepted = [
+        _serialize_result_to_seed_row(result) for result in results if result.status == "ok"
+    ]
+    return "".join(f"{line}\n" for line in accepted)
+
+
 def _build_report(judge_agent_id: str, results: list[ContestationRowResult]) -> ContestationsReport:
     counts = {"ok": 0, "degraded": 0, "judge_unavailable": 0, "skipped": 0}
     for r in results:
@@ -1176,12 +1252,15 @@ def _build_report(judge_agent_id: str, results: list[ContestationRowResult]) -> 
     )
 
 
-def _report_to_dict(report: ContestationsReport) -> dict[str, Any]:
+def _report_to_dict(
+    report: ContestationsReport,
+    *,
+    include_judge_agent_id: bool = False,
+) -> dict[str, Any]:
     """JSON-serializable form (ContestationRowResult → dict per contestation row)."""
     from dataclasses import asdict
 
-    return {
-        "judge_agent_id": report.judge_agent_id,
+    payload = {
         "n_rows": report.n_rows,
         "n_ok": report.n_ok,
         "n_degraded": report.n_degraded,
@@ -1189,6 +1268,9 @@ def _report_to_dict(report: ContestationsReport) -> dict[str, Any]:
         "n_skipped": report.n_skipped,
         "rows": [asdict(t) for t in report.rows],
     }
+    if include_judge_agent_id:
+        payload["judge_agent_id"] = report.judge_agent_id
+    return payload
 
 
 # ── Top-level orchestrator ────────────────────────────────────────────────────
@@ -1201,9 +1283,9 @@ async def _arun_contestations(
     sync_client: Any,
     async_client: Any,
 ) -> ContestationsReport:
-    """Async core. Loads contestation rows, materializes the judge agent, processes
-    rows concurrently up to config.concurrency, streams results to disk,
-    and tears down the judge in the finally block.
+    """Async core. Loads contestation rows, materializes or reuses the judge agent,
+    processes rows concurrently up to config.concurrency, streams results to disk,
+    and tears down temporary judges in the finally block.
 
     sync_client is a SeekrFlow (sync) used for lifecycle calls:
     drafter introspection, judge agent create / wait / delete.
@@ -1218,9 +1300,12 @@ async def _arun_contestations(
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     if not rows:
-        seed_path.write_text("", encoding="utf-8")
+        _atomic_write_text(seed_path, "")
         report = _build_report("", [])
-        report_path.write_text(json.dumps(_report_to_dict(report), indent=2), encoding="utf-8")
+        _atomic_write_text(
+            report_path,
+            json.dumps(_report_to_dict(report), indent=2),
+        )
         sidecar_path.unlink(missing_ok=True)
         return report
 
@@ -1231,55 +1316,76 @@ async def _arun_contestations(
         config.judge_top_k_cap,
     )
 
-    judge_agent: Any = None
-    write_lock = asyncio.Lock()
+    judge_agent_id = config.judge_agent_id
+    created_judge_agent_id: str | None = None
     results: list[ContestationRowResult] = []
 
     try:
-        judge_agent = _create_judge_agent(
-            sync_client,
-            inherited=inherited,
-            judge_model=config.judge_model,
-            judge_top_k=judge_top_k,
-            reasoning_effort=config.judge_reasoning_effort,
-        )
-        sidecar_path.write_text(judge_agent.id)
+        if judge_agent_id is None:
+            judge_agent = _create_judge_agent(
+                sync_client,
+                inherited=inherited,
+                judge_model=config.judge_model,
+                judge_top_k=judge_top_k,
+                reasoning_effort=config.judge_reasoning_effort,
+            )
+            judge_agent_id = judge_agent.id
+            created_judge_agent_id = judge_agent.id
+            sidecar_path.write_text(judge_agent.id)
+        else:
+            sidecar_path.unlink(missing_ok=True)
         _wait_for_active(
             sync_client,
-            judge_agent.id,
+            judge_agent_id,
             max_wait=config.judge_deploy_timeout_sec,
         )
 
         sem = asyncio.Semaphore(config.concurrency)
 
-        # Truncate seed file before appending results
-        seed_path.write_text("")
-
-        async def _process_one(contestation_row: ContestationRow) -> ContestationRowResult:
+        async def _process_one(
+            idx: int, contestation_row: ContestationRow
+        ) -> tuple[int, ContestationRowResult]:
             async with sem:
-                result = await _run_contestation_row(
+                return idx, await _run_contestation_row(
                     async_client,
                     config=config,
-                    judge_agent_id=judge_agent.id,
+                    judge_agent_id=judge_agent_id,
                     row=contestation_row,
                 )
-            async with write_lock:
-                with seed_path.open("a", encoding="utf-8") as f:
-                    f.write(_serialize_result_to_seed_row(result) + "\n")
-            return result
 
-        results = list(await asyncio.gather(*(_process_one(r) for r in rows)))
+        indexed_results: list[tuple[int, ContestationRowResult]] = []
+        tasks = [asyncio.create_task(_process_one(i, r)) for i, r in enumerate(rows)]
+        for completed, task in enumerate(asyncio.as_completed(tasks), start=1):
+            idx, result = await task
+            indexed_results.append((idx, result))
+            print(
+                "[contestations] corrected rows: "
+                f"{completed}/{len(rows)} "
+                f"(last={result.test_id}, status={result.status})",
+                flush=True,
+            )
+        results = [result for _, result in sorted(indexed_results, key=lambda item: item[0])]
     finally:
-        if judge_agent is not None:
+        if created_judge_agent_id is not None and not config.keep_judge:
             try:
-                _delete_judge_agent(sync_client, judge_agent.id)
+                _delete_judge_agent(sync_client, created_judge_agent_id)
                 sidecar_path.unlink(missing_ok=True)
             except Exception:
                 # leave sidecar in place so the user can see the leaked agent id
                 pass
 
-    report = _build_report(judge_agent.id if judge_agent else "", results)
-    report_path.write_text(json.dumps(_report_to_dict(report), indent=2))
+    report = _build_report(judge_agent_id or "", results)
+    _atomic_write_text(seed_path, _serialize_results_to_seed_text(results))
+    _atomic_write_text(
+        report_path,
+        json.dumps(
+            _report_to_dict(
+                report,
+                include_judge_agent_id=bool(config.keep_judge or config.judge_agent_id),
+            ),
+            indent=2,
+        ),
+    )
     return report
 
 
@@ -1297,14 +1403,15 @@ def run_contestations(
     async_client is an AsyncSeekrFlow used for all per-row await machinery:
     threads, runs, messages.
 
-    Materializes a retrieval-equipped judge agent, runs all contestation rows through
-    the per-contestation state machine, and writes:
+    Materializes a retrieval-equipped judge agent unless config.judge_agent_id is
+    set, runs all contestation rows through the per-contestation state machine,
+    and writes:
       - <output>.corrected_seed.jsonl    — Stage 1 GT-schema artifact
       - <output>.contestations_report.json — telemetry sidecar
       - <output>.judge_agent_id.txt      — recovery aid (deleted on success)
 
-    Caller is responsible for chaining
-    the corrected_seed.jsonl into Stage 2 (ground_truth_pairs_main).
+    Caller is responsible for feeding the corrected_seed.jsonl into the
+    pipeline augmentation phase.
     """
     return asyncio.run(
         _arun_contestations(contestations_path, output_path, config, sync_client, async_client)

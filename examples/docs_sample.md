@@ -1,14 +1,14 @@
-# Sample Benefits Notes
+# Example Library Notes
 
 This small document is a toy source corpus for local examples and smoke tests.
 
-For the sample dataset, the CalFresh gross income limit for a household of 5 is
-$1,750 per month.
+Members can borrow a laptop kit for 14 days. One renewal is allowed when no one
+else has reserved the kit.
 
-A student may qualify for CalFresh if they meet an exemption such as working
-enough hours, caring for a dependent child, or joining an approved employment
-program.
+A late laptop kit has a $5 per day fee, capped at $25 per checkout.
 
-For off-topic questions, the assistant should answer general knowledge
-questions naturally when possible and avoid inventing a California benefits
-connection when the topic is unrelated.
+Guests cannot reserve study rooms. Visitors can use an open study room as a
+walk-in, but reservations are available only to members.
+
+For unrelated general questions, the assistant should answer normally when it
+can and should not invent a connection to the library policy.

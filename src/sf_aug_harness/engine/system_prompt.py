@@ -61,7 +61,10 @@ def rewrite_system_prompts_jsonl(
 
     tmp_path = output_path.with_suffix(output_path.suffix + ".tmp")
     try:
-        with input_path.open("r", encoding="utf-8") as fin, tmp_path.open("w", encoding="utf-8") as fout:
+        with (
+            input_path.open("r", encoding="utf-8") as fin,
+            tmp_path.open("w", encoding="utf-8") as fout,
+        ):
             for line in fin:
                 line = line.rstrip("\n")
                 if not line:

@@ -6,13 +6,11 @@ import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from typing import List, Optional, Tuple
 
 from seekrai import SeekrFlow
 from seekrai.types import FilePurpose, InfrastructureConfig, LoRAConfig, TrainingConfig
 
 from sf_aug_harness.engine.runtime_paths import jobs_dir
-
 
 TRAINING_DEFAULTS = {
     "n_epochs": 5,
@@ -52,7 +50,7 @@ def _slugify_component(value: str) -> str:
 
 def derive_experiment_name(
     base_model: str,
-    dataset_label: Optional[str],
+    dataset_label: str | None,
     use_lora: bool,
     args: argparse.Namespace,
 ) -> str:
@@ -261,12 +259,12 @@ def find_obj_by_value(items, attr: str, value: str):
     return None
 
 
-def read_jsonl(path: Path) -> List[dict]:
+def read_jsonl(path: Path) -> list[dict]:
     with path.open("r", encoding="utf-8") as handle:
         return [json.loads(line) for line in handle if line.strip()]
 
 
-def write_jsonl(path: Path, rows: List[dict]) -> None:
+def write_jsonl(path: Path, rows: list[dict]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8") as handle:
         for row in rows:
@@ -274,7 +272,7 @@ def write_jsonl(path: Path, rows: List[dict]) -> None:
             handle.write("\n")
 
 
-def read_parquet_as_records(path: Path) -> List[dict]:
+def read_parquet_as_records(path: Path) -> list[dict]:
     import pyarrow.parquet as pq
 
     table = pq.read_table(str(path))
@@ -282,7 +280,7 @@ def read_parquet_as_records(path: Path) -> List[dict]:
     return [{"messages": col[i].as_py()} for i in range(table.num_rows)]
 
 
-def write_parquet_from_records(path: Path, records: List[dict]) -> None:
+def write_parquet_from_records(path: Path, records: list[dict]) -> None:
     import pyarrow as pa
     import pyarrow.parquet as pq
 
@@ -299,7 +297,7 @@ def split_local_dataset(
     source: Path,
     train_ratio: float,
     seed: int,
-) -> Tuple[Path, Path]:
+) -> tuple[Path, Path]:
     is_parquet = source.suffix.lower() in (".parquet", ".pq")
 
     if is_parquet:
@@ -369,7 +367,7 @@ def job_ids_path(sidecar_dir: Path | None = None) -> Path:
     return (sidecar_dir or jobs_dir()) / "ft_job_ids.json"
 
 
-def save_ft_ids(ft_ids: List[dict], sidecar_dir: Path | None = None) -> Path:
+def save_ft_ids(ft_ids: list[dict], sidecar_dir: Path | None = None) -> Path:
     path = job_ids_path(sidecar_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(ft_ids, indent=2), encoding="utf-8")
@@ -377,7 +375,7 @@ def save_ft_ids(ft_ids: List[dict], sidecar_dir: Path | None = None) -> Path:
     return path
 
 
-def datasets_from_args(args: argparse.Namespace) -> List[str]:
+def datasets_from_args(args: argparse.Namespace) -> list[str]:
     datasets = list(args.dataset or [])
     datasets.extend(args.training_files or [])
     return datasets
@@ -424,7 +422,7 @@ def write_sidecar(
     return sidecar_path
 
 
-def wait_for_fine_tunes(client: SeekrFlow, ft_ids: List[str]) -> dict:
+def wait_for_fine_tunes(client: SeekrFlow, ft_ids: list[str]) -> dict:
     """Poll all fine-tune jobs until they reach a terminal state."""
     pending = set(ft_ids)
     results = {}
@@ -454,9 +452,9 @@ def launch_job(
     if use_lora:
         lora_config = LoRAConfig(r=args.lora_r, alpha=args.lora_alpha)
 
-    train_file_id: Optional[str] = None
-    val_file_id: Optional[str] = None
-    dataset_label: Optional[str] = None
+    train_file_id: str | None = None
+    val_file_id: str | None = None
+    dataset_label: str | None = None
 
     if args.split_dataset:
         dataset_path = Path(os.path.abspath(os.path.expanduser(dataset_identifier)))
@@ -473,7 +471,9 @@ def launch_job(
     else:
         train_dataset = resolve_dataset(client, dataset_identifier)
         train_file_id = train_dataset.id
-        dataset_label = getattr(train_dataset, "filename", None) or getattr(train_dataset, "id", None)
+        dataset_label = getattr(train_dataset, "filename", None) or getattr(
+            train_dataset, "id", None
+        )
 
         if args.validation_dataset:
             val_dataset = resolve_dataset(client, args.validation_dataset)
@@ -489,7 +489,7 @@ def launch_job(
 
     training_kwargs = {
         "training_files": [train_file_id],
-        #"validation_files": [val_file_id],
+        # "validation_files": [val_file_id],
         "model": args.base_model,
         "n_epochs": args.n_epochs,
         "n_checkpoints": args.n_checkpoints,
